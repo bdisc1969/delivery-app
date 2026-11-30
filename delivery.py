@@ -3,6 +3,7 @@
 import math
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 
 import requests
 
@@ -32,7 +33,7 @@ SINGLE_TRIP_MAX_WEIGHT = 33000
 MULTI_TRIP_MULTIPLIER = 1.5
 
 ADDRESS_HELP = (
-    "Try City, ST for an estimate, or enter the street address, city, state and ZIP."
+    "Enter a street address, paste a pin as latitude, longitude, or try City, ST for an estimate."
 )
 STREET_MISMATCH = (
     "Google did not verify a match for the full street address. "
@@ -42,8 +43,10 @@ CITY_MISMATCH = (
     "Google returned a different location. Correct the city and state or ask dispatch to verify it."
 )
 VERIFY_UNAVAILABLE = "Street address verification is unavailable. Ask dispatch to verify the address."
-ROUTE_ERROR = "Google could not return a driving route. Check the address or ask dispatch to verify it."
+ROUTE_ERROR = "Google could not return a driving route. Check the location or ask dispatch to verify it."
 
+COORDINATE_NUMBER = r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
+COORDINATES_PATTERN = re.compile(rf"({COORDINATE_NUMBER})(?: *, *| +)({COORDINATE_NUMBER})")
 CITY_PATTERN = re.compile(r"[A-Za-z][A-Za-z .’'-]*")
 LOCALITY_PATTERN = re.compile(r"(.+?)[ ,]+([A-Za-z]{2})(?:[ ,]+([0-9]{5})(?:-([0-9]{4}))?)?")
 STREET_PATTERN = re.compile(r"(\d+[A-Za-z]?) (\S.*)")
@@ -86,6 +89,7 @@ class Destination:
     street: str = ""
     zip_code: str = ""
     zip_suffix: str = ""
+    pin: bool = False
 
 
 @dataclass(frozen=True)
@@ -98,6 +102,18 @@ class Route:
 def parse_destination(raw):
     if "|" in raw or len(raw) > 200 or any(ord(char) < 32 for char in raw):
         raise QuoteUnavailable(ADDRESS_HELP)
+    cleaned = raw.strip()
+    coordinate_text = cleaned[1:-1].strip() if cleaned.startswith("(") and cleaned.endswith(")") else cleaned
+    coordinates = COORDINATES_PATTERN.fullmatch(coordinate_text)
+    if coordinates:
+        latitude, longitude = coordinates.groups()
+        if Decimal(latitude).copy_abs() > 90 or Decimal(longitude).copy_abs() > 180:
+            raise QuoteUnavailable(
+                "Check the pin. Latitude must be between −90 and 90 and longitude between −180 and 180."
+            )
+        pin = f"{latitude.lstrip('+')},{longitude.lstrip('+')}"
+        return Destination(pin, "", "", pin=True)
+
     address = " ".join(raw.split()).rstrip(" ,")
     address = re.sub(r"(?i)[ ,]+(?:us|usa|united states)$", "", address)
     locality = LOCALITY_PATTERN.fullmatch(address)
@@ -254,6 +270,9 @@ def checked_route(route_target, api_key):
 
 
 def get_route(destination, api_key, verify_streets=False):
+    if destination.pin:
+        _, miles = checked_route(destination.text, api_key)
+        return Route(destination.text.replace(",", ", "), miles)
     if destination.street and verify_streets:
         try:
             route_target, expected_label, estimate = verify_street(destination, api_key)

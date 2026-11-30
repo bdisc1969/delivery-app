@@ -75,11 +75,11 @@ with st.container(key="quote_workspace"):
 
 with inputs:
     raw_destination = st.text_input(
-        "Delivery address or city",
+        "Delivery address, city or pin",
         placeholder="Street address, City, ST ZIP",
         max_chars=200,
     )
-    st.caption("Enter a street address or City, ST.")
+    st.caption("Paste pin coordinates as latitude, longitude.")
     weight = st.number_input(
         "Shipment weight (lbs)", min_value=0.0, value=None, step=100.0, placeholder="Enter weight"
     )
@@ -113,13 +113,18 @@ with result, st.container(border=True, key="quote_result"):
         else:
             label = f"Delivery Price ({route.estimate} estimate)" if route.estimate else "Delivery Price"
             st.metric(label, f"${price:,.2f}")
-            st.caption("Estimate location" if route.estimate else "Matched address")
+            if destination.pin:
+                st.caption("Delivery pin (latitude, longitude)")
+            else:
+                st.caption("Estimate location" if route.estimate else "Matched address")
             st.text(route.destination)
             st.markdown(f"**Road miles** · {route.miles:,.2f} mi")
             block_label = "Estimated Paladin time block" if route.estimate else "Paladin time block"
             st.markdown(f"**{block_label}** · {time_block} min")
             if route.estimate:
                 st.caption("Confirm the jobsite address before scheduling.")
+            if destination.pin:
+                st.caption("Confirm the truck entrance before scheduling.")
             if multiple_trips:
                 st.warning("Multiple trips required. Confirm total schedule time with dispatch.")
             if over_12ft:

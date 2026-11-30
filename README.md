@@ -6,6 +6,7 @@ The app reads `GOOGLE_API_KEY` from Streamlit Secrets. Keep keys in the deployed
 ## Address matching
 
 - The starting address is Bailey Discount Building Supply, 880 East Collin Raye Dr, De Queen, AR 71832. The app checks Google's returned origin before using the route.
+- Paste a decimal map pin as `latitude, longitude`. The app sends the coordinates directly to Distance Matrix and displays the pin used for pricing. Google snaps coordinates to a nearby road, so confirm the truck entrance before scheduling.
 - Enter a street address with the city, state and ZIP for a jobsite quote. Common street and highway formats also work without a comma before the city.
 - A single non-partial rooftop match for the same house number, street, city, state and ZIP produces a jobsite quote. An interpolated point meeting those same checks produces a **nearby estimate**. Distance Matrix routes to that place ID, and the returned destination must match.
 - When a street or its route cannot be verified, the app asks Distance Matrix for a separate route to the entered city and state. If it returns the same city and state, the app shows a **city estimate** with the location used. Entering `City, ST` goes directly to this estimate. Estimates include a provisional Paladin time block and a prompt to confirm the jobsite before scheduling.
