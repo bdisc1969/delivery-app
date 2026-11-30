@@ -1,0 +1,266 @@
+"""Route verification and the existing Bailey delivery calculations."""
+
+import math
+import re
+from dataclasses import dataclass
+
+import requests
+
+
+ORIGIN = "880 East Collin Raye Dr, De Queen, AR 71832"
+MAPS_API = "https://maps.googleapis.com/maps/api"
+METERS_PER_MILE = 1609.34
+
+FLAT_FEE_WITHIN_6_MILES = 25.00
+BASE_FEE_BEYOND_6_MILES = 25.00
+PER_MILE_RATE_BEYOND_6_MILES = 1.60
+CURRENT_DIESEL_PRICE = 4.29
+BASELINE_DIESEL_PRICE = 3.50
+FUEL_COST_FACTOR = 0.20
+FUEL_SURCHARGE_PER_MILE = max(
+    0, (CURRENT_DIESEL_PRICE - BASELINE_DIESEL_PRICE) * FUEL_COST_FACTOR
+)
+
+AVERAGE_SPEED_MPH = 30
+UNLOAD_TIME_MINUTES = 30
+TIME_INCREMENT = 30
+MAX_BLOCK_TIME = 480
+MIN_BLOCK_TIME = 30
+
+# Every single-trip truck in the previous app used the same price multiplier.
+SINGLE_TRIP_MAX_WEIGHT = 33000
+MULTI_TRIP_MULTIPLIER = 1.5
+
+ADDRESS_HELP = (
+    "Enter a house number and street, then city, state and ZIP. "
+    "For a city estimate, enter City, ST. Ask dispatch to verify incomplete addresses."
+)
+STREET_MISMATCH = (
+    "Google did not verify a match for the full street address. "
+    "Correct the address or ask dispatch to verify it."
+)
+CITY_MISMATCH = (
+    "Google returned a different location. Correct the city and state or ask dispatch to verify it."
+)
+VERIFY_UNAVAILABLE = "Street address verification is unavailable. Ask dispatch to verify the address."
+ROUTE_ERROR = "Google could not return a driving route. Check the address or ask dispatch to verify it."
+
+CITY_PATTERN = re.compile(r"[A-Za-z][A-Za-z .’'-]*")
+STATE_ZIP_PATTERN = re.compile(r"([A-Za-z]{2}) (\d{5})(?:-(\d{4}))?")
+STREET_PATTERN = re.compile(r"(\d+[A-Za-z]?) (\S.*)")
+
+DIRECTIONS = {
+    "north": "n", "south": "s", "east": "e", "west": "w",
+    "northeast": "ne", "northwest": "nw", "southeast": "se", "southwest": "sw",
+}
+SUFFIXES = {
+    "avenue": "ave", "boulevard": "blvd", "circle": "cir", "court": "ct",
+    "drive": "dr", "highway": "hwy", "lane": "ln", "parkway": "pkwy",
+    "place": "pl", "road": "rd", "street": "st", "terrace": "ter", "trail": "trl",
+}
+
+
+class QuoteUnavailable(Exception):
+    def __init__(self, message, destination="", origin=""):
+        super().__init__(message)
+        self.destination = destination
+        self.origin = origin
+
+
+@dataclass(frozen=True)
+class Destination:
+    text: str
+    city: str
+    state: str
+    number: str = ""
+    street: str = ""
+    zip_code: str = ""
+    zip_suffix: str = ""
+
+
+@dataclass(frozen=True)
+class Route:
+    destination: str
+    miles: float
+    city_estimate: bool
+
+
+def parse_destination(raw):
+    if "|" in raw or len(raw) > 200 or any(ord(char) < 32 for char in raw):
+        raise QuoteUnavailable(ADDRESS_HELP)
+    parts = [" ".join(part.split()) for part in raw.split(",")]
+    if parts[-1].casefold() in {"us", "usa", "united states"}:
+        parts.pop()
+    address = ", ".join(parts) + ", USA"
+
+    if len(parts) == 2:
+        city, state = parts
+        if CITY_PATTERN.fullmatch(city) and re.fullmatch(r"[A-Za-z]{2}", state):
+            return Destination(address, city, state.upper())
+    if len(parts) == 3:
+        street, city, state_zip = parts
+        street_match = STREET_PATTERN.fullmatch(street)
+        state_match = STATE_ZIP_PATTERN.fullmatch(state_zip)
+        if street_match and CITY_PATTERN.fullmatch(city) and state_match:
+            number, route = street_match.groups()
+            state, zip_code, zip_suffix = state_match.groups(default="")
+            return Destination(address, city, state.upper(), number, route, zip_code, zip_suffix)
+    raise QuoteUnavailable(ADDRESS_HELP)
+
+
+def normalized_label(label):
+    return " ".join(label.casefold().split())
+
+
+def street_words(street):
+    words = normalized_label(street).split()
+    if not words:
+        return ()
+    words = [word.rstrip(".") for word in words]
+    words[0] = DIRECTIONS.get(words[0], words[0])
+    words[-1] = DIRECTIONS.get(words[-1], words[-1])
+    has_trailing_direction = len(words) > 1 and words[-1] in DIRECTIONS.values()
+    suffix_index = -2 if has_trailing_direction else -1
+    words[suffix_index] = SUFFIXES.get(words[suffix_index], words[suffix_index])
+    # Highway prefixes occur before the route number, e.g. "Highway 278 E".
+    if words[0] == "highway":
+        words[0] = "hwy"
+    return tuple(words)
+
+
+def maps_response(endpoint, api_key, params, error):
+    try:
+        response = requests.get(
+            f"{MAPS_API}/{endpoint}/json",
+            params={**params, "key": api_key, "language": "en"},
+            timeout=(3, 8),
+            allow_redirects=False,
+        )
+        response.raise_for_status()
+        data = response.json()
+    except (requests.RequestException, ValueError):
+        # Request exceptions can contain the URL and API key.
+        raise QuoteUnavailable(error) from None
+    if not isinstance(data, dict):
+        raise QuoteUnavailable(error)
+    return data
+
+
+def verify_street(destination, api_key):
+    data = maps_response("geocode", api_key, {"address": destination.text}, VERIFY_UNAVAILABLE)
+    if data.get("status") == "ZERO_RESULTS":
+        raise QuoteUnavailable(STREET_MISMATCH)
+    if data.get("status") != "OK":
+        raise QuoteUnavailable(VERIFY_UNAVAILABLE)
+
+    results = data.get("results")
+    if not isinstance(results, list) or len(results) != 1:
+        raise QuoteUnavailable(STREET_MISMATCH)
+    label = ""
+    try:
+        match = results[0]
+        label = match["formatted_address"]
+        if not isinstance(label, str) or not label.strip():
+            raise ValueError
+        place_id = match["place_id"]
+        components = {
+            kind: (part["long_name"], part["short_name"])
+            for part in match["address_components"]
+            for kind in part["types"]
+        }
+        city = components.get("locality") or components.get("postal_town") or ("", "")
+        valid = (
+            match.get("partial_match", False) is False
+            and isinstance(match["types"], list)
+            and bool({"street_address", "premise", "subpremise"}.intersection(match["types"]))
+            and match["geometry"]["location_type"] == "ROOFTOP"
+            and isinstance(place_id, str) and re.fullmatch(r"[A-Za-z0-9_-]+", place_id)
+            and normalized_label(city[0]) == normalized_label(destination.city)
+            and components["country"][1] == "US"
+            and components["administrative_area_level_1"][1] == destination.state
+            and components["postal_code"][1] == destination.zip_code
+            and components["street_number"][1].casefold() == destination.number.casefold()
+            and street_words(components["route"][0]) == street_words(destination.street)
+            and (
+                not destination.zip_suffix
+                or components["postal_code_suffix"][1] == destination.zip_suffix
+            )
+        )
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise QuoteUnavailable(STREET_MISMATCH, label if isinstance(label, str) else "") from None
+    if not valid:
+        raise QuoteUnavailable(STREET_MISMATCH, label)
+    return f"place_id:{place_id}", label
+
+
+def matrix_route(destination, api_key):
+    data = maps_response(
+        "distancematrix", api_key,
+        {"origins": ORIGIN + ", USA", "destinations": destination, "mode": "driving"},
+        ROUTE_ERROR,
+    )
+    if data.get("status") != "OK":
+        raise QuoteUnavailable(ROUTE_ERROR)
+    try:
+        origin, = data["origin_addresses"]
+        resolved, = data["destination_addresses"]
+        if not all(isinstance(label, str) and label.strip() for label in (origin, resolved)):
+            raise ValueError
+        row, = data["rows"]
+        element, = row["elements"]
+        if element["status"] != "OK":
+            raise ValueError
+        meters = element["distance"]["value"]
+        if type(meters) is not int or meters < 0:
+            raise ValueError
+    except (IndexError, KeyError, TypeError, ValueError):
+        raise QuoteUnavailable(ROUTE_ERROR) from None
+    return origin, resolved, meters / METERS_PER_MILE
+
+
+def get_route(destination, api_key, verify_streets=False):
+    route_target = destination.text
+    if destination.street and verify_streets:
+        route_target, expected_label = verify_street(destination, api_key)
+
+    origin, resolved, miles = matrix_route(route_target, api_key)
+    # Compare whole display strings. Distance Matrix has no address component metadata.
+    origin_labels = {
+        ORIGIN + ", USA",
+        "880 E Collin Raye Dr, De Queen, AR 71832, USA",
+        "880 East Collin Raye Drive, De Queen, AR 71832, USA",
+        "880 E Collin Raye Drive, De Queen, AR 71832, USA",
+    }
+    if normalized_label(origin) not in {normalized_label(label) for label in origin_labels}:
+        raise QuoteUnavailable(
+            "Google returned a different starting address for Bailey. Ask dispatch to verify the route.",
+            resolved, origin,
+        )
+    if destination.street:
+        if not verify_streets:
+            raise QuoteUnavailable(VERIFY_UNAVAILABLE, resolved)
+        if normalized_label(resolved) != normalized_label(expected_label):
+            raise QuoteUnavailable(STREET_MISMATCH, resolved)
+    else:
+        city_label = re.escape(normalized_label(f"{destination.city}, {destination.state}"))
+        # A city label may include a ZIP. A street or a different city/state cannot match.
+        if not re.fullmatch(rf"{city_label}(?: [0-9]{{5}})?, usa", normalized_label(resolved)):
+            raise QuoteUnavailable(CITY_MISMATCH, resolved)
+    return Route(resolved, miles, city_estimate=not destination.street)
+
+
+def calculate_quote(miles, weight_lbs):
+    if weight_lbs is None or not math.isfinite(weight_lbs) or weight_lbs < 0:
+        raise QuoteUnavailable("Enter the shipment weight before calculating a delivery price.")
+    if miles <= 6:
+        base_price = FLAT_FEE_WITHIN_6_MILES
+    else:
+        effective_rate = PER_MILE_RATE_BEYOND_6_MILES + FUEL_SURCHARGE_PER_MILE
+        base_price = BASE_FEE_BEYOND_6_MILES + miles * effective_rate
+
+    multiple_trips = weight_lbs > SINGLE_TRIP_MAX_WEIGHT
+    price = base_price * MULTI_TRIP_MULTIPLIER if multiple_trips else base_price
+    total_minutes = miles / AVERAGE_SPEED_MPH * 60 + UNLOAD_TIME_MINUTES
+    rounded_minutes = math.ceil(total_minutes / TIME_INCREMENT) * TIME_INCREMENT
+    time_block = min(max(rounded_minutes, MIN_BLOCK_TIME), MAX_BLOCK_TIME)
+    return price, time_block, multiple_trips

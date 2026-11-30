@@ -1,0 +1,276 @@
+import unittest
+from unittest.mock import Mock, patch
+
+import requests
+from streamlit.testing.v1 import AppTest
+
+from delivery import ORIGIN, QuoteUnavailable, calculate_quote, get_route, parse_destination
+
+
+CITY = "Wickes, AR"
+CITY_MATCH = CITY + ", USA"
+CITY_HALL = "132 Highway 278 E, Wickes, AR 71973"
+CITY_HALL_MATCH = "132 Hwy 278 E, Wickes, AR 71973, USA"
+ORIGIN_MATCH = "880 E Collin Raye Dr, De Queen, AR 71832, USA"
+TEST_KEY = "fake-key-for-tests"
+
+
+def matrix_response(destination=CITY_MATCH, origin=ORIGIN_MATCH, meters=32139, status="OK"):
+    return {
+        "status": "OK",
+        "origin_addresses": [origin],
+        "destination_addresses": [destination],
+        "rows": [{"elements": [{"status": status, "distance": {"value": meters}}]}],
+    }
+
+
+def geocode_response():
+    components = [
+        ("street_number", "132", "132"),
+        ("route", "Hwy 278 E", "Hwy 278 E"),
+        ("locality", "Wickes", "Wickes"),
+        ("administrative_area_level_1", "Arkansas", "AR"),
+        ("postal_code", "71973", "71973"),
+        ("country", "United States", "US"),
+    ]
+    return {
+        "status": "OK",
+        "results": [{
+            "formatted_address": CITY_HALL_MATCH,
+            "place_id": "test-wickes-city-hall",
+            "types": ["street_address"],
+            "geometry": {"location_type": "ROOFTOP"},
+            "address_components": [
+                {"long_name": long, "short_name": short, "types": [kind]}
+                for kind, long, short in components
+            ],
+        }],
+    }
+
+
+def response(body):
+    result = Mock()
+    result.json.return_value = body
+    return result
+
+
+class RouteTests(unittest.TestCase):
+    def test_wickes_city_estimate_and_origin_request(self):
+        with patch("delivery.requests.get", return_value=response(matrix_response())) as http:
+            route = get_route(parse_destination(CITY), TEST_KEY)
+        self.assertEqual(route.destination, CITY_MATCH)
+        self.assertTrue(route.city_estimate)
+        self.assertAlmostEqual(route.miles, 19.97, places=2)
+        self.assertTrue(http.call_args.args[0].endswith("/distancematrix/json"))
+        self.assertEqual(http.call_args.kwargs["params"]["origins"], ORIGIN + ", USA")
+        self.assertEqual(http.call_args.kwargs["params"]["destinations"], CITY_MATCH)
+
+    def test_city_estimate_accepts_same_city_label_with_a_zip(self):
+        match = "Wickes, AR 71973, USA"
+        with patch("delivery.requests.get", return_value=response(matrix_response(match))):
+            route = get_route(parse_destination(CITY), TEST_KEY)
+        self.assertTrue(route.city_estimate)
+        self.assertEqual(route.destination, match)
+
+    def test_verified_full_address_routes_to_place_id(self):
+        replies = [response(geocode_response()), response(matrix_response(CITY_HALL_MATCH))]
+        with patch("delivery.requests.get", side_effect=replies) as http:
+            route = get_route(parse_destination(CITY_HALL), TEST_KEY, verify_streets=True)
+        self.assertFalse(route.city_estimate)
+        self.assertEqual(route.destination, CITY_HALL_MATCH)
+        geocode, matrix = http.call_args_list
+        self.assertTrue(geocode.args[0].endswith("/geocode/json"))
+        self.assertEqual(geocode.kwargs["params"]["address"], CITY_HALL + ", USA")
+        self.assertEqual(matrix.kwargs["params"]["destinations"], "place_id:test-wickes-city-hall")
+
+    def test_street_requires_verification_even_if_matrix_label_matches(self):
+        with patch(
+            "delivery.requests.get", return_value=response(matrix_response(CITY_HALL_MATCH))
+        ) as http:
+            with self.assertRaisesRegex(QuoteUnavailable, "verification is unavailable") as failure:
+                get_route(parse_destination(CITY_HALL), TEST_KEY)
+        self.assertEqual(failure.exception.destination, CITY_HALL_MATCH)
+        http.assert_called_once()
+        self.assertTrue(http.call_args.args[0].endswith("/distancematrix/json"))
+
+    def test_incomplete_highway_or_unstructured_address_is_rejected(self):
+        for address in ("Hwy 84, Wickes, AR 71973", "132 Hwy 278 E, AR", "71973", "Wickes|De Queen, AR"):
+            with self.subTest(address=address), self.assertRaises(QuoteUnavailable):
+                parse_destination(address)
+
+    def test_changed_street_address_fields_are_rejected_before_routing(self):
+        addresses = (
+            "133 Highway 278 E, Wickes, AR 71973",
+            "132 Highway 84 E, Wickes, AR 71973",
+            "132 Highway 278 W, Wickes, AR 71973",
+            "132 Highway 278 E, De Queen, AR 71973",
+            "132 Highway 278 E, Wickes, OK 71973",
+            "132 Highway 278 E, Wickes, AR 71832",
+        )
+        for address in addresses:
+            with self.subTest(address=address), patch(
+                "delivery.requests.get", return_value=response(geocode_response())
+            ) as http:
+                with self.assertRaisesRegex(QuoteUnavailable, "full street address") as failure:
+                    get_route(parse_destination(address), TEST_KEY, verify_streets=True)
+                self.assertEqual(failure.exception.destination, CITY_HALL_MATCH)
+                http.assert_called_once()
+
+    def test_partial_fallback_coarse_or_ambiguous_geocodes_are_rejected(self):
+        for change in (
+            {"partial_match": True},
+            {"types": ["locality"]},
+            {"types": ["postal_code"]},
+            {"geometry": {"location_type": "RANGE_INTERPOLATED"}},
+            {"formatted_address": ""},
+        ):
+            with self.subTest(change=change):
+                data = geocode_response()
+                data["results"][0].update(change)
+                with patch("delivery.requests.get", return_value=response(data)) as http:
+                    with self.assertRaises(QuoteUnavailable):
+                        get_route(parse_destination(CITY_HALL), TEST_KEY, verify_streets=True)
+                    http.assert_called_once()
+        data = geocode_response()
+        data["results"].append(data["results"][0].copy())
+        with patch("delivery.requests.get", return_value=response(data)) as http:
+            with self.assertRaises(QuoteUnavailable):
+                get_route(parse_destination(CITY_HALL), TEST_KEY, verify_streets=True)
+            http.assert_called_once()
+
+    def test_unexpected_origin_city_and_verified_destination_are_rejected(self):
+        cases = [
+            (CITY, [matrix_response(origin="De Queen, AR 71832, USA")]),
+            (CITY, [matrix_response(destination="Wickes, OK, USA")]),
+            (CITY, [matrix_response(destination=CITY_HALL_MATCH)]),
+            (CITY_HALL, [geocode_response(), matrix_response(destination=CITY_MATCH)]),
+        ]
+        for address, bodies in cases:
+            with self.subTest(address=address, bodies=len(bodies)), patch(
+                "delivery.requests.get", side_effect=[response(body) for body in bodies]
+            ):
+                with self.assertRaises(QuoteUnavailable):
+                    get_route(parse_destination(address), TEST_KEY, verify_streets=True)
+
+    def test_routing_errors_withhold_price_and_redact_request_details(self):
+        errors = (
+            response({"status": "REQUEST_DENIED", "error_message": TEST_KEY}),
+            response(matrix_response(status="ZERO_RESULTS")),
+            response(matrix_response(meters=-1)),
+            response({"status": "OK", "rows": []}),
+            requests.Timeout(f"Request failed with key={TEST_KEY}"),
+        )
+        for error in errors:
+            with self.subTest(error=type(error)), patch(
+                "delivery.requests.get", side_effect=[error]
+            ):
+                with self.assertRaisesRegex(QuoteUnavailable, "could not return a driving route") as failure:
+                    get_route(parse_destination(CITY), TEST_KEY)
+                self.assertNotIn(TEST_KEY, str(failure.exception))
+
+
+class PricingTests(unittest.TestCase):
+    def test_current_rate_multipliers_and_time_blocks(self):
+        cases = (
+            (0, 33000, "$25.00", 30, False),
+            (6, 1000, "$25.00", 60, False),
+            (6, 33001, "$37.50", 60, True),
+            (6.01, 1000, "$35.57", 60, False),
+            (15, 2500, "$51.37", 60, False),
+            (15.01, 14000, "$51.39", 90, False),
+            (19.97, 33000, "$60.11", 90, False),
+            (19.97, 33001, "$90.16", 90, True),
+            (300, 1000, "$552.40", 480, False),
+        )
+        for miles, weight, expected_price, block, trips in cases:
+            with self.subTest(miles=miles, weight=weight):
+                price, minutes, multiple_trips = calculate_quote(miles, weight)
+                self.assertEqual((f"${price:.2f}", minutes, multiple_trips), (expected_price, block, trips))
+
+    def test_missing_weight_withholds_price(self):
+        with self.assertRaisesRegex(QuoteUnavailable, "shipment weight"):
+            calculate_quote(19.97, None)
+
+
+class AppTests(unittest.TestCase):
+    def setUp(self):
+        self.app = AppTest.from_file("../delivery_calculator.py")
+        self.app.secrets["GOOGLE_API_KEY"] = TEST_KEY
+        self.app.run()
+
+    def submit(self, address, weight=1000.0):
+        self.app.text_input[0].set_value(address)
+        self.app.number_input[0].set_value(weight)
+        self.app.button[0].click().run()
+        self.assertFalse(self.app.exception)
+
+    def test_success_then_edit_error_and_second_success(self):
+        with patch("delivery.requests.get", side_effect=[
+            response(matrix_response()), requests.Timeout(),
+            response(matrix_response("De Queen, AR, USA", meters=8047)),
+        ]):
+            self.submit(CITY)
+            self.assertEqual(self.app.metric[0].label, "Delivery Price (city estimate)")
+            self.assertEqual(self.app.metric[0].value, "$60.11")
+            self.assertEqual(self.app.text[0].value, CITY_MATCH)
+
+            self.app.text_input[0].set_value("De Queen, AR").run()
+            self.assertFalse(self.app.metric)
+            self.assertFalse(self.app.text)
+
+            self.submit("De Queen, AR")
+            self.assertFalse(self.app.metric)
+            self.assertIn("could not return a driving route", self.app.error[0].value)
+
+            self.submit("De Queen, AR")
+            self.assertEqual(self.app.metric[0].value, "$25.00")
+            self.assertEqual(self.app.text[0].value, "De Queen, AR, USA")
+
+    def test_default_street_verification_uses_one_quote_and_dispatch_flags(self):
+        self.app.checkbox[0].check()
+        self.app.checkbox[1].check()
+        with patch("delivery.requests.get", side_effect=[
+            response(geocode_response()), response(matrix_response(CITY_HALL_MATCH)),
+        ]):
+            self.submit(CITY_HALL, 33001.0)
+        self.assertEqual(len(self.app.metric), 1)
+        self.assertEqual(self.app.metric[0].label, "Delivery Price")
+        self.assertEqual(self.app.metric[0].value, "$90.16")
+        self.assertEqual(self.app.text[0].value, CITY_HALL_MATCH)
+        self.assertTrue(any("Paladin time block" in item.value and "90 min" in item.value for item in self.app.markdown))
+        self.assertTrue(any("Multiple trips" in item.value for item in self.app.warning))
+        self.assertTrue(any("combined load" in item.value for item in self.app.caption))
+        self.assertTrue(any("over 12 ft" in item.value for item in self.app.caption))
+
+    def test_dispatch_only_setting_withholds_street_quotes(self):
+        self.app.secrets["VERIFY_STREET_ADDRESSES"] = False
+        with patch(
+            "delivery.requests.get", return_value=response(matrix_response(CITY_HALL_MATCH))
+        ) as http:
+            self.submit(CITY_HALL)
+        self.assertFalse(self.app.metric)
+        self.assertIn("verification is unavailable", self.app.error[0].value)
+        http.assert_called_once()
+        self.assertTrue(http.call_args.args[0].endswith("/distancematrix/json"))
+
+    def test_blank_weight_and_incomplete_street_show_no_price_or_route(self):
+        with patch("delivery.requests.get") as http:
+            self.submit(CITY, None)
+            self.assertFalse(self.app.metric)
+            self.assertIn("shipment weight", self.app.error[0].value)
+            self.submit("Hwy 84, Wickes, AR 71973")
+            self.assertFalse(self.app.metric)
+            self.assertIn("house number", self.app.error[0].value)
+        http.assert_not_called()
+
+    def test_mismatch_displays_resolved_address_without_a_price(self):
+        self.app.secrets["VERIFY_STREET_ADDRESSES"] = True
+        with patch("delivery.requests.get", return_value=response(geocode_response())):
+            self.submit("132 Highway 278 E, Wickes, AR 71832")
+        self.assertFalse(self.app.metric)
+        self.assertEqual(self.app.text[0].value, CITY_HALL_MATCH)
+        self.assertIn("verify", self.app.error[0].value)
+
+
+if __name__ == "__main__":
+    unittest.main()

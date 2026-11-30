@@ -1,237 +1,136 @@
+from pathlib import Path
+
 import streamlit as st
-import requests
-from urllib.parse import quote
-import math
 
-# Google Maps API key (stored in secrets.toml)
-API_KEY = st.secrets["GOOGLE_API_KEY"]
+from delivery import QuoteUnavailable, calculate_quote, get_route, parse_destination
 
-# Starting address
-ORIGIN = "880 East Collin Raye Drive, De Queen, AR 71832"
 
-# =========================
-# PRICING (BASE + FUEL LOGIC)
-# =========================
+ASSETS = Path(__file__).resolve().parent
 
-# Base pricing (your stable pricing)
-FLAT_FEE_WITHIN_6_MILES = 25.00
-BASE_FEE_BEYOND_6_MILES = 25.00
-PER_MILE_RATE_BEYOND_6_MILES = 1.60
-
-# Fuel pricing inputs (ONLY thing you update going forward)
-CURRENT_DIESEL_PRICE = 4.29
-BASELINE_DIESEL_PRICE = 3.50
-
-# How aggressively you pass fuel cost through (tune this)
-FUEL_COST_FACTOR = 0.20
-
-# Calculated fuel surcharge per mile
-FUEL_SURCHARGE_PER_MILE = max(
-    0,
-    (CURRENT_DIESEL_PRICE - BASELINE_DIESEL_PRICE) * FUEL_COST_FACTOR
-)
-
-# =========================
-# TIME CALCULATION
-# =========================
-AVERAGE_SPEED_MPH = 30
-UNLOAD_TIME_MINUTES = 30
-TIME_INCREMENT = 30
-MAX_BLOCK_TIME = 480
-MIN_BLOCK_TIME = 30
-
-# =========================
-# TRUCK PARAMETERS
-# =========================
-MALENA_MAX_WEIGHT = 2500
-MALENA_MAX_DISTANCE = 15
-ORBEN_MAX_WEIGHT = 14000
-VONDELL_MAX_WEIGHT = 33000
-MULTI_TRIP_MULTIPLIER = 1.5
-
-# =========================
-# UI STYLING
-# =========================
-st.markdown("""
+st.set_page_config(page_title="Bailey Delivery Quote", layout="wide")
+st.markdown(
+    """
     <style>
-    .stApp {
-        background-color: #2a2e7f;
-        color: #ffffff;
+    [data-testid="stMainBlockContainer"] {
+        max-width: 70rem;
+        padding-top: 3.25rem;
+        padding-bottom: 2rem;
     }
-    .stTextInput > div > input,
-    .stNumberInput > div > input {
-        background-color: #ffffff;
-        color: #000000;
-        font-size: 18px;
-        padding: 10px;
-        border-radius: 5px;
+    .st-key-quote_title {
+        background: #282b71;
+        border-radius: .75rem;
+        padding: .5rem 1rem;
     }
-    .stButton > button {
-        background-color: #ffffff;
-        color: #2a2e7f;
-        font-size: 18px;
-        padding: 10px 20px;
-        border-radius: 5px;
+    .st-key-quote_title h1 {
+        color: #fff;
+        padding: .35rem 0;
+        font-size: clamp(1.65rem, 3vw, 2.25rem);
+    }
+    .st-key-quote_title [data-testid="stHorizontalBlock"] {
+        align-items: center;
+        flex-wrap: nowrap;
+    }
+    .st-key-quote_title [data-testid="stColumn"]:first-child {
+        flex: 0 0 3rem;
+        min-width: 3rem;
+    }
+    .st-key-quote_result [data-testid="stMetricValue"] {
+        font-size: clamp(2.25rem, 5vw, 3.25rem);
+        font-weight: 700;
+    }
+    /* Streamlit sends edits on Enter or blur. Hide the prior price while a field is being edited. */
+    .st-key-quote_workspace:has([data-testid="stTextInput"] input:focus)
+        .st-key-quote_result:has([data-testid="stMetricValue"]),
+    .st-key-quote_workspace:has([data-testid="stNumberInput"] input:focus)
+        .st-key-quote_result:has([data-testid="stMetricValue"]) {
+        visibility: hidden;
+    }
+    @media (max-width: 760px) {
+        .st-key-quote_workspace > [data-testid="stVerticalBlock"]
+            > [data-testid="stHorizontalBlock"] {
+            flex-wrap: wrap;
+        }
+        .st-key-quote_workspace > [data-testid="stVerticalBlock"]
+            > [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {
+            flex: 1 1 100%;
+            min-width: 0;
+        }
     }
     </style>
-""", unsafe_allow_html=True)
+    """,
+    unsafe_allow_html=True,
+)
 
-# =========================
-# LOGO
-# =========================
-try:
-    with open("Bailey Discount - WhiteMan.png", "rb") as file:
-        logo_image = file.read()
-    st.image(logo_image, width=200, use_container_width=False)
-except FileNotFoundError:
-    st.write("Logo not available. Upload Bailey Discount - WhiteMan.png to GitHub.")
-
-# =========================
-# DISTANCE FUNCTION
-# =========================
-def get_distance(destination):
-    try:
-        origin_encoded = quote(ORIGIN)
-        destination_encoded = quote(destination)
-        url = (
-            "https://maps.googleapis.com/maps/api/distancematrix/json"
-            f"?origins={origin_encoded}&destinations={destination_encoded}&key={API_KEY}"
-        )
-        response = requests.get(url)
-        data = response.json()
-
-        if data["status"] != "OK":
-            return None, f"API Error: {data.get('error_message', 'Unknown error')}"
-
-        element = data["rows"][0]["elements"][0]
-        if element["status"] != "OK":
-            return None, "Cannot find route to address"
-
-        distance_meters = element["distance"]["value"]
-        distance_miles = distance_meters / 1609.34
-        return distance_miles, None
-
-    except Exception as e:
-        return None, f"Error: {str(e)}"
-
-# =========================
-# TIME FUNCTION
-# =========================
-def calculate_block_time(distance):
-    travel_time = (distance / AVERAGE_SPEED_MPH) * 60
-    total_time = travel_time + UNLOAD_TIME_MINUTES
-    rounded_time = math.ceil(total_time / TIME_INCREMENT) * TIME_INCREMENT
-    return min(max(rounded_time, MIN_BLOCK_TIME), MAX_BLOCK_TIME)
-
-# =========================
-# TRUCK LOGIC
-# =========================
-def select_truck_and_multiplier(weight_lbs, distance, over_12ft, consolidate_delivery):
-
-    if consolidate_delivery == "Yes":
-        if weight_lbs <= VONDELL_MAX_WEIGHT:
-            return "Truck #103 – Vondell", 1.0
-        else:
-            return "Multiple Trips Required", MULTI_TRIP_MULTIPLIER
-
-    if over_12ft == "Yes":
-        if weight_lbs <= ORBEN_MAX_WEIGHT:
-            return "Truck #101 – Orben", 1.0
-        elif weight_lbs <= VONDELL_MAX_WEIGHT:
-            return "Truck #103 – Vondell", 1.0
-        else:
-            return "Multiple Trips Required", MULTI_TRIP_MULTIPLIER
-
-    if weight_lbs <= MALENA_MAX_WEIGHT and distance <= MALENA_MAX_DISTANCE:
-        return "Truck #102 – Malena", 1.0
-    elif weight_lbs <= ORBEN_MAX_WEIGHT:
-        return "Truck #101 – Orben", 1.0
-    elif weight_lbs <= VONDELL_MAX_WEIGHT:
-        return "Truck #103 – Vondell", 1.0
+with st.container(key="quote_title"):
+    logo = ASSETS / "Bailey Discount - WhiteMan.png"
+    if logo.is_file():
+        logo_column, title_column = st.columns([1, 12], gap="small")
+        logo_column.image(str(logo), width=48)
+        title_column.title("Delivery Quote", anchor=False)
     else:
-        return "Multiple Trips Required", MULTI_TRIP_MULTIPLIER
+        st.title("Delivery Quote", anchor=False)
 
-# =========================
-# APP UI
-# =========================
-st.title("Bailey's Delivery Price Calculator")
+with st.container(key="quote_workspace"):
+    inputs, result = st.columns([1, 1], gap="large")
 
-destination = st.text_input("Enter Delivery Address")
+with inputs:
+    raw_destination = st.text_input(
+        "Delivery address or city",
+        placeholder="Street address, City, ST ZIP",
+        max_chars=200,
+    )
+    st.caption("Enter City, ST for a city estimate.")
+    weight = st.number_input(
+        "Shipment weight (lbs)", min_value=0.0, value=None, step=100.0, placeholder="Enter weight"
+    )
+    over_12ft = st.checkbox("Material over 12 ft")
+    ride_along = st.checkbox("Ride with a scheduled delivery")
+    submitted = st.button("Calculate delivery price", type="primary")
 
-weight_lbs = st.number_input(
-    "Enter Shipment Weight (lbs)",
-    min_value=0.0,
-    step=100.0
-)
-
-over_12ft = st.radio(
-    "Any material over 12 feet long?",
-    ["No", "Yes"],
-    horizontal=True
-)
-
-consolidate_delivery = st.radio(
-    "Is there already a delivery scheduled that this order should ride with?",
-    ["No", "Yes"],
-    horizontal=True
-)
-
-if st.button("Calculate"):
-    if not destination:
-        st.error("Please enter an address")
-    else:
-        distance, error = get_distance(destination)
-
-        if error:
-            st.error(error)
+with result, st.container(border=True, key="quote_result"):
+    if submitted:
+        try:
+            destination = parse_destination(raw_destination)
+            if weight is None:
+                raise QuoteUnavailable("Enter the shipment weight before calculating a delivery price.")
+            try:
+                api_key = st.secrets["GOOGLE_API_KEY"]
+                verify_streets = st.secrets.get("VERIFY_STREET_ADDRESSES", True) is True
+            except (FileNotFoundError, KeyError):
+                raise QuoteUnavailable("Google routing is unavailable. Ask dispatch to verify the route.") from None
+            if not isinstance(api_key, str) or not api_key.strip():
+                raise QuoteUnavailable("Google routing is unavailable. Ask dispatch to verify the route.")
+            route = get_route(destination, api_key, verify_streets)
+            price, time_block, multiple_trips = calculate_quote(route.miles, weight)
+        except QuoteUnavailable as error:
+            st.error(str(error))
+            if error.destination:
+                st.caption("Google returned this destination")
+                st.text(error.destination)
+            if error.origin:
+                st.caption("Google returned this origin")
+                st.text(error.origin)
         else:
-            # Apply fuel-adjusted rate
-            effective_rate = PER_MILE_RATE_BEYOND_6_MILES + FUEL_SURCHARGE_PER_MILE
+            label = "Delivery Price (city estimate)" if route.city_estimate else "Delivery Price"
+            st.metric(label, f"${price:,.2f}")
+            st.caption("Matched address")
+            st.text(route.destination)
+            st.markdown(f"**Road miles** · {route.miles:,.2f} mi")
+            st.markdown(f"**Paladin time block** · {time_block} min")
+            if route.city_estimate:
+                st.caption("Use a verified street address for a jobsite quote.")
+            if multiple_trips:
+                st.warning("Multiple trips required. Confirm total schedule time with dispatch.")
+            if over_12ft:
+                st.caption("Dispatch must confirm capacity for material over 12 ft.")
+            if ride_along:
+                st.caption("Dispatch must confirm the combined load fits the scheduled delivery.")
+    else:
+        st.caption("Enter the delivery details to calculate a price.")
 
-            if distance <= 6:
-                base_price = FLAT_FEE_WITHIN_6_MILES
-            else:
-                base_price = BASE_FEE_BEYOND_6_MILES + (distance * effective_rate)
-
-            truck, multiplier = select_truck_and_multiplier(
-                weight_lbs,
-                distance,
-                over_12ft,
-                consolidate_delivery
-            )
-
-            total_price = base_price * multiplier
-            block_time = calculate_block_time(distance)
-
-            st.markdown(f"""
-            <div style="
-                background-color:#ffffff;
-                color:#000000;
-                padding:20px;
-                border-radius:10px;
-                font-size:18px;
-            ">
-
-            <div style="font-size:32px; font-weight:bold; color:#d32f2f;">
-            🚚 {truck}
-            </div>
-
-            <hr>
-
-            <div><strong>Distance:</strong> {distance:.2f} miles</div>
-            <div><strong>Weight:</strong> {weight_lbs:.0f} lbs</div>
-            <div><strong>Delivery Price:</strong> ${total_price:.2f}</div>
-            <div><strong>Time Block:</strong> {block_time} minutes</div>
-
-            </div>
-            """, unsafe_allow_html=True)
-
-# =========================
-# QR CODE
-# =========================
-try:
-    with open("qr_code.png", "rb") as file:
-        qr_image = file.read()
-    st.image(qr_image, caption="Scan to access this app", width=150, use_container_width=False)
-except FileNotFoundError:
-    st.write("QR code not available.")
+qr_code = ASSETS / "qr_code.png"
+if not qr_code.is_file():
+    qr_code = ASSETS / "Screenshot 2025-05-20 164932.jpg"
+if qr_code.is_file():
+    with st.expander("App QR code"):
+        st.image(str(qr_code), caption="Scan to open the delivery calculator", width=150)
