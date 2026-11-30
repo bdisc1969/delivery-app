@@ -50,6 +50,21 @@ def geocode_response():
     }
 
 
+def general_geocode(kind, label, name=""):
+    result = geocode_response()["results"][0]
+    result["types"] = [kind]
+    result["formatted_address"] = label
+    result["address_components"] = [
+        component for component in result["address_components"]
+        if component["types"][0] not in {"street_number", "route"}
+    ]
+    if name:
+        result["address_components"].append({
+            "long_name": name, "short_name": name, "types": ["premise"]
+        })
+    return {"status": "OK", "results": [result]}
+
+
 def response(body):
     result = Mock()
     result.json.return_value = body
@@ -57,6 +72,68 @@ def response(body):
 
 
 class RouteTests(unittest.TestCase):
+    def test_plain_language_place_gets_city_estimate_if_google_finds_only_the_entered_town(self):
+        for query in ("bogg springs wickes ar", "Bogg Springs, Wickes, AR"):
+            replies = [
+                response(matrix_response()),
+                response(general_geocode("locality", CITY_MATCH)),
+            ]
+            if "," in query:
+                replies.reverse()
+            with self.subTest(query=query), patch("delivery.requests.get", side_effect=replies) as http:
+                route = get_route(parse_destination(query), TEST_KEY, verify_streets=True)
+                self.assertEqual((route.estimate, route.destination), ("city", CITY_MATCH))
+                self.assertAlmostEqual(route.miles, 19.97, places=2)
+                self.assertEqual(http.call_count, 2)
+
+    def test_named_place_prefers_a_matching_landmark_over_the_town(self):
+        place = "Wickes City Hall"
+        address = f"{place} Wickes AR"
+        with patch("delivery.requests.get", side_effect=[
+            response(matrix_response()),
+            response(general_geocode("point_of_interest", CITY_HALL_MATCH, place)),
+            response(matrix_response(CITY_HALL_MATCH, meters=33300)),
+        ]) as http:
+            route = get_route(parse_destination(address), TEST_KEY, verify_streets=True)
+        self.assertEqual(route.estimate, "place")
+        self.assertEqual(route.destination, f"{place} · {CITY_HALL_MATCH}")
+        self.assertEqual(http.call_args.kwargs["params"]["destinations"], "place_id:test-wickes-city-hall")
+
+    def test_town_only_and_zip_only_are_estimates(self):
+        zip_label = "Wickes, AR 71973, USA"
+        cases = [("Wickes", "locality", zip_label, CITY_MATCH, "city"),
+                 ("71973", "postal_code", zip_label, zip_label, "ZIP code")]
+        for query, kind, geocoded, routed, estimate in cases:
+            with self.subTest(query=query), patch("delivery.requests.get", side_effect=[
+                response(general_geocode(kind, geocoded)), response(matrix_response(routed)),
+            ]):
+                route = get_route(parse_destination(query), TEST_KEY, verify_streets=True)
+            self.assertEqual((route.estimate, route.destination), (estimate, routed))
+
+    def test_unroutable_place_text_can_still_verify_town(self):
+        with patch("delivery.requests.get", side_effect=[
+            response(matrix_response(status="NOT_FOUND")),
+            response(general_geocode("locality", CITY_MATCH)),
+            response(matrix_response()),
+        ]):
+            route = get_route(parse_destination("Bogg Springs Wickes AR"), TEST_KEY, verify_streets=True)
+        self.assertEqual((route.estimate, route.destination), ("city", CITY_MATCH))
+
+    def test_same_name_in_wrong_state_or_multiple_search_matches_are_not_priced(self):
+        wrong_state = general_geocode("point_of_interest", CITY_HALL_MATCH, "Bogg Springs Baptist Camp")
+        for part in wrong_state["results"][0]["address_components"]:
+            if "administrative_area_level_1" in part["types"]:
+                part.update(long_name="Oklahoma", short_name="OK")
+        ambiguous = general_geocode("point_of_interest", CITY_HALL_MATCH, "Bogg Springs Baptist Camp")
+        ambiguous["results"].append(ambiguous["results"][0].copy())
+        for geocode in (wrong_state, ambiguous):
+            with self.subTest(geocode=geocode), patch("delivery.requests.get", side_effect=[
+                response(matrix_response("Wickes, OK, USA")), response(geocode),
+            ]) as http:
+                with self.assertRaisesRegex(QuoteUnavailable, "add the town and state or ZIP"):
+                    get_route(parse_destination("bogg springs wickes ar"), TEST_KEY, verify_streets=True)
+                self.assertEqual(http.call_count, 2)
+
     def test_pin_routes_directly_without_address_lookup(self):
         for entered in (
             PRECISE_PARK_PIN, PRECISE_PARK_PIN.replace(" ", ""),
@@ -145,7 +222,7 @@ class RouteTests(unittest.TestCase):
                 http.assert_called_once()
 
     def test_no_usable_city_or_multiple_destinations_are_rejected(self):
-        for address in ("132 Hwy 278 E, AR", "132 Hwy 278 East, AR", "71973", "Wickes|De Queen, AR"):
+        for address in ("132 Hwy 278 E, AR", "132 Hwy 278 East, AR", "719", "", "Wickes|De Queen, AR"):
             with self.subTest(address=address), self.assertRaises(QuoteUnavailable):
                 parse_destination(address)
 
@@ -284,6 +361,16 @@ class AppTests(unittest.TestCase):
         self.app.button[0].click().run()
         self.assertFalse(self.app.exception)
 
+    def test_cashier_place_query_shows_a_price_and_estimate_location(self):
+        with patch("delivery.requests.get", side_effect=[
+            response(matrix_response()), response(general_geocode("locality", CITY_MATCH)),
+        ]):
+            self.submit("bogg springs wickes ar", 33000.0)
+        self.assertEqual(self.app.metric[0].label, "Delivery Price (city estimate)")
+        self.assertEqual(self.app.metric[0].value, "$60.11")
+        self.assertEqual(self.app.text[0].value, CITY_MATCH)
+        self.assertFalse(self.app.info)
+
     def test_pin_displays_coordinates_and_failed_second_pin_has_no_price(self):
         with patch("delivery.requests.get", side_effect=[
             response(matrix_response("Herman Dierks Park, De Queen, AR", meters=1400)),
@@ -355,9 +442,9 @@ class AppTests(unittest.TestCase):
             self.submit(CITY, None)
             self.assertFalse(self.app.metric)
             self.assertIn("shipment weight", self.app.info[0].value)
-            self.submit("Hwy 84")
+            self.submit("")
             self.assertFalse(self.app.metric)
-            self.assertIn("try City, ST", self.app.info[0].value)
+            self.assertIn("Enter an address, place name", self.app.info[0].value)
             self.assertFalse(self.app.error)
         http.assert_not_called()
 

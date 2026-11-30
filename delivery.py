@@ -33,14 +33,14 @@ SINGLE_TRIP_MAX_WEIGHT = 33000
 MULTI_TRIP_MULTIPLIER = 1.5
 
 ADDRESS_HELP = (
-    "Enter a street address, paste a pin as latitude, longitude, or try City, ST for an estimate."
+    "Enter an address, place name, town, ZIP code or map pin."
 )
 STREET_MISMATCH = (
     "Google did not verify a match for the full street address. "
     "Correct the address or ask dispatch to verify it."
 )
 CITY_MISMATCH = (
-    "Google returned a different location. Correct the city and state or ask dispatch to verify it."
+    "Check the place name, add the town and state or ZIP, or paste a map pin."
 )
 VERIFY_UNAVAILABLE = "Street address verification is unavailable. Ask dispatch to verify the address."
 ROUTE_ERROR = "Google could not return a driving route. Check the location or ask dispatch to verify it."
@@ -50,6 +50,12 @@ COORDINATES_PATTERN = re.compile(rf"({COORDINATE_NUMBER})(?: *, *| +)({COORDINAT
 CITY_PATTERN = re.compile(r"[A-Za-z][A-Za-z .’'-]*")
 LOCALITY_PATTERN = re.compile(r"(.+?)[ ,]+([A-Za-z]{2})(?:[ ,]+([0-9]{5})(?:-([0-9]{4}))?)?")
 STREET_PATTERN = re.compile(r"(\d+[A-Za-z]?) (\S.*)")
+ZIP_PATTERN = re.compile(r"([0-9]{5})(?:-[0-9]{4})?")
+STATE_CODES = set(
+    "AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO "
+    "MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY".split()
+)
+PLACE_TYPES = ("point_of_interest", "establishment", "premise", "park", "natural_feature", "campground")
 
 DIRECTIONS = {
     "north": "n", "south": "s", "east": "e", "west": "w",
@@ -80,6 +86,10 @@ class QuoteUnavailable(Exception):
         self.origin = origin
 
 
+class NoDestinationRoute(QuoteUnavailable):
+    pass
+
+
 @dataclass(frozen=True)
 class Destination:
     text: str
@@ -90,6 +100,7 @@ class Destination:
     zip_code: str = ""
     zip_suffix: str = ""
     pin: bool = False
+    search: str = ""
 
 
 @dataclass(frozen=True)
@@ -116,9 +127,18 @@ def parse_destination(raw):
 
     address = " ".join(raw.split()).rstrip(" ,")
     address = re.sub(r"(?i)[ ,]+(?:us|usa|united states)$", "", address)
+    postal = ZIP_PATTERN.fullmatch(address)
+    if postal:
+        return Destination(address, "", "", zip_code=postal[1], search=address)
+
     locality = LOCALITY_PATTERN.fullmatch(address)
-    if not locality:
-        raise QuoteUnavailable(ADDRESS_HELP)
+    if not locality or locality[2].upper() not in STATE_CODES:
+        # Coordinate-like or incomplete numbered inputs need a usable destination.
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9 .’'&,()/\-]*", address) or re.match(
+            r"(?i)^(?:nan|inf(?:inity)?)[ ,]", address
+        ):
+            raise QuoteUnavailable(ADDRESS_HELP)
+        return Destination(address, "", "", search=address)
 
     street_city, state, zip_code, zip_suffix = locality.groups(default="")
     street, _, city = street_city.rpartition(",")
@@ -137,7 +157,9 @@ def parse_destination(raw):
         postal = f"{zip_code}-{zip_suffix}" if zip_suffix else zip_code
         text = f"{street}, {city}, {state} {postal}, USA"
         return Destination(text, city, state, number, route, zip_code, zip_suffix)
-    return Destination(f"{city}, {state}, USA", city, state)
+    # Keep a place name ahead of an explicitly typed town, e.g. "City Hall, Wickes, AR".
+    search = address if CITY_PATTERN.fullmatch(street) else ""
+    return Destination(f"{city}, {state}, USA", city, state, zip_code=zip_code, search=search)
 
 
 def normalized_label(label):
@@ -178,6 +200,14 @@ def maps_response(endpoint, api_key, params, error):
     return data
 
 
+def address_components(match):
+    return {
+        kind: (part["long_name"], part["short_name"])
+        for part in match["address_components"]
+        for kind in part["types"]
+    }
+
+
 def verify_street(destination, api_key):
     data = maps_response("geocode", api_key, {"address": destination.text}, VERIFY_UNAVAILABLE)
     if data.get("status") == "ZERO_RESULTS":
@@ -195,11 +225,7 @@ def verify_street(destination, api_key):
         if not isinstance(label, str) or not label.strip():
             raise ValueError
         place_id = match["place_id"]
-        components = {
-            kind: (part["long_name"], part["short_name"])
-            for part in match["address_components"]
-            for kind in part["types"]
-        }
+        components = address_components(match)
         city = components.get("locality") or components.get("postal_town") or ("", "")
         precision = match["geometry"]["location_type"]
         valid = (
@@ -242,6 +268,8 @@ def matrix_route(destination, api_key):
             raise ValueError
         row, = data["rows"]
         element, = row["elements"]
+        if element["status"] in {"NOT_FOUND", "ZERO_RESULTS"}:
+            raise NoDestinationRoute(ROUTE_ERROR)
         if element["status"] != "OK":
             raise ValueError
         meters = element["distance"]["value"]
@@ -269,6 +297,85 @@ def checked_route(route_target, api_key):
     return resolved, miles
 
 
+def city_label_matches(resolved, city, state):
+    label = re.escape(normalized_label(f"{city}, {state}"))
+    return bool(re.fullmatch(rf"{label}(?: [0-9]{{5}})?, usa", normalized_label(resolved)))
+
+
+def place_terms(text):
+    return re.findall(r"[a-z0-9]+", text.casefold())
+
+
+def remove_trailing_terms(terms, suffix):
+    if suffix and terms[-len(suffix):] == suffix:
+        return terms[:-len(suffix)]
+    return terms
+
+
+def find_place_estimate(destination, api_key, city_route=None):
+    query = destination.search or destination.text.removesuffix(", USA")
+    if ZIP_PATTERN.fullmatch(query):
+        params = {"components": f"country:US|postal_code:{destination.zip_code}"}
+    else:
+        params = {"address": query, "components": "country:US"}
+    data = maps_response("geocode", api_key, params, CITY_MISMATCH)
+    results = data.get("results")
+    if data.get("status") != "OK" or not isinstance(results, list) or len(results) != 1:
+        raise QuoteUnavailable(CITY_MISMATCH)
+
+    try:
+        match = results[0]
+        components = address_components(match)
+        city = (components.get("locality") or components.get("postal_town") or ("", ""))[0]
+        state_name, state_code = components["administrative_area_level_1"]
+        zip_code = components.get("postal_code", ("", ""))[1]
+        label = match["formatted_address"]
+        place_id = match["place_id"]
+        types = match["types"]
+        if (
+            not isinstance(types, list)
+            or not label.strip()
+            or not re.fullmatch(r"[A-Za-z0-9_-]+", place_id)
+            or components["country"][1] != "US"
+            or (destination.state and state_code != destination.state)
+            or (destination.zip_code and zip_code != destination.zip_code)
+            or (destination.search and destination.city and place_terms(city) != place_terms(destination.city))
+        ):
+            raise QuoteUnavailable(CITY_MISMATCH)
+
+        if ZIP_PATTERN.fullmatch(query) and "postal_code" in types:
+            estimate, name = "ZIP code", ""
+        else:
+            terms = remove_trailing_terms(place_terms(query), ["usa"])
+            terms = remove_trailing_terms(terms, place_terms(zip_code))
+            terms = remove_trailing_terms(terms, place_terms(state_name))
+            terms = remove_trailing_terms(terms, place_terms(state_code))
+            place_name = remove_trailing_terms(terms, place_terms(city))
+            if place_name != terms and "locality" in types:
+                estimate, name = "city", ""
+            else:
+                if match.get("partial_match", False) is not False or not set(types).intersection(PLACE_TYPES):
+                    raise QuoteUnavailable(CITY_MISMATCH)
+                name = next((
+                    components[kind][0] for kind in PLACE_TYPES
+                    if kind in components
+                    and place_name and place_terms(components[kind][0])[:len(place_name)] == place_name
+                ), "")
+                if not name:
+                    raise QuoteUnavailable(CITY_MISMATCH)
+                estimate = "place"
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise QuoteUnavailable(CITY_MISMATCH) from None
+
+    if estimate == "city" and city_route and city_label_matches(city_route.destination, city, state_code):
+        return city_route
+    resolved, miles = checked_route(f"place_id:{place_id}", api_key)
+    same_city = estimate == "city" and city_label_matches(resolved, city, state_code)
+    if not same_city and normalized_label(resolved) != normalized_label(label):
+        raise QuoteUnavailable(CITY_MISMATCH, resolved)
+    return Route(f"{name} · {resolved}" if name else resolved, miles, estimate)
+
+
 def get_route(destination, api_key, verify_streets=False):
     if destination.pin:
         _, miles = checked_route(destination.text, api_key)
@@ -283,13 +390,46 @@ def get_route(destination, api_key, verify_streets=False):
             if error.origin:
                 raise
 
-    # Route separately to the entered city. Never price a rejected street match.
+    # Try a named place before falling back to a city explicitly entered after a comma.
+    if destination.search and verify_streets:
+        try:
+            return find_place_estimate(destination, api_key)
+        except QuoteUnavailable as error:
+            if error.origin or not destination.city:
+                raise
+    if not destination.city:
+        raise QuoteUnavailable(CITY_MISMATCH)
+
+    # Route separately to the city. Never price a rejected street match.
     city_address = f"{destination.city}, {destination.state}, USA"
-    resolved, miles = checked_route(city_address, api_key)
-    city_label = re.escape(normalized_label(f"{destination.city}, {destination.state}"))
-    if not re.fullmatch(rf"{city_label}(?: [0-9]{{5}})?, usa", normalized_label(resolved)):
-        raise QuoteUnavailable(CITY_MISMATCH, resolved)
-    return Route(resolved, miles, "city")
+    words = destination.city.split()
+    flexible_search = not destination.street and not destination.search and len(words) > 1
+    try:
+        resolved, miles = checked_route(city_address, api_key)
+    except NoDestinationRoute:
+        if verify_streets and flexible_search:
+            return find_place_estimate(destination, api_key)
+        raise
+    if city_label_matches(resolved, destination.city, destination.state):
+        return Route(resolved, miles, "city")
+
+    # An unpunctuated place search may resolve to the town at the end of the query.
+    # Validate the entire label against that user-entered suffix and the entered state.
+    if flexible_search:
+        city_suffix_matches = any(
+            city_label_matches(resolved, " ".join(words[index:]), destination.state)
+            for index in range(1, len(words))
+        )
+        city_route = Route(resolved, miles, "city") if city_suffix_matches else None
+        if verify_streets:
+            try:
+                return find_place_estimate(destination, api_key, city_route)
+            except QuoteUnavailable as error:
+                if error.origin:
+                    raise
+        if city_route:
+            return city_route
+    raise QuoteUnavailable(CITY_MISMATCH, resolved)
 
 
 def calculate_quote(miles, weight_lbs):
