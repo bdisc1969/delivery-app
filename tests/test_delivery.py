@@ -226,8 +226,7 @@ class AppTests(unittest.TestCase):
             self.assertEqual(self.app.metric[0].value, "$25.00")
             self.assertEqual(self.app.text[0].value, "De Queen, AR, USA")
 
-    def test_verified_address_uses_one_quote_and_dispatch_flags(self):
-        self.app.secrets["VERIFY_STREET_ADDRESSES"] = True
+    def test_default_street_verification_uses_one_quote_and_dispatch_flags(self):
         self.app.checkbox[0].check()
         self.app.checkbox[1].check()
         with patch("delivery.requests.get", side_effect=[
@@ -242,6 +241,17 @@ class AppTests(unittest.TestCase):
         self.assertTrue(any("Multiple trips" in item.value for item in self.app.warning))
         self.assertTrue(any("combined load" in item.value for item in self.app.caption))
         self.assertTrue(any("over 12 ft" in item.value for item in self.app.caption))
+
+    def test_dispatch_only_setting_withholds_street_quotes(self):
+        self.app.secrets["VERIFY_STREET_ADDRESSES"] = False
+        with patch(
+            "delivery.requests.get", return_value=response(matrix_response(CITY_HALL_MATCH))
+        ) as http:
+            self.submit(CITY_HALL)
+        self.assertFalse(self.app.metric)
+        self.assertIn("verification is unavailable", self.app.error[0].value)
+        http.assert_called_once()
+        self.assertTrue(http.call_args.args[0].endswith("/distancematrix/json"))
 
     def test_blank_weight_and_incomplete_street_show_no_price_or_route(self):
         with patch("delivery.requests.get") as http:

@@ -95,7 +95,7 @@ with result, st.container(border=True, key="quote_result"):
                 raise QuoteUnavailable("Enter the shipment weight before calculating a delivery price.")
             try:
                 api_key = st.secrets["GOOGLE_API_KEY"]
-                verify_streets = st.secrets.get("VERIFY_STREET_ADDRESSES", False) is True
+                verify_streets = st.secrets.get("VERIFY_STREET_ADDRESSES", True) is True
             except (FileNotFoundError, KeyError):
                 raise QuoteUnavailable("Google routing is unavailable. Ask dispatch to verify the route.") from None
             if not isinstance(api_key, str) or not api_key.strip():
