@@ -13,6 +13,8 @@ CITY_HALL = "132 Highway 278 E, Wickes, AR 71973"
 CITY_HALL_MATCH = "132 Hwy 278 E, Wickes, AR 71973, USA"
 ORIGIN_MATCH = "880 E Collin Raye Dr, De Queen, AR 71832, USA"
 TEST_KEY = "fake-key-for-tests"
+PARK_PIN = "34.04191, -94.33225"
+PRECISE_PARK_PIN = "34.041910010020003, -94.332250060050004"
 
 
 def matrix_response(destination=CITY_MATCH, origin=ORIGIN_MATCH, meters=32139, status="OK"):
@@ -55,6 +57,41 @@ def response(body):
 
 
 class RouteTests(unittest.TestCase):
+    def test_pin_routes_directly_without_address_lookup(self):
+        for entered in (
+            PRECISE_PARK_PIN, PRECISE_PARK_PIN.replace(" ", ""),
+            PRECISE_PARK_PIN.replace(",", ""), f"({PRECISE_PARK_PIN})",
+        ):
+            with self.subTest(entered=entered), patch(
+                "delivery.requests.get", return_value=response(matrix_response("Herman Dierks Park, De Queen, AR"))
+            ) as http:
+                destination = parse_destination(entered)
+                self.assertTrue(destination.pin)
+                route = get_route(destination, TEST_KEY, verify_streets=True)
+                self.assertEqual(route.destination, PRECISE_PARK_PIN)
+                self.assertEqual(route.estimate, "")
+                self.assertAlmostEqual(route.miles, 19.97, places=2)
+                http.assert_called_once()
+                self.assertTrue(http.call_args.args[0].endswith("/distancematrix/json"))
+                self.assertEqual(http.call_args.kwargs["params"]["destinations"], PRECISE_PARK_PIN.replace(" ", ""))
+                self.assertEqual(http.call_args.kwargs["params"]["origins"], ORIGIN + ", USA")
+
+    def test_invalid_coordinates_are_rejected_before_routing(self):
+        for value in ("91, -94", "34, -181", "-90.000000000000000000000000000001, 0"):
+            with self.subTest(value=value), self.assertRaisesRegex(QuoteUnavailable, "Check the pin"):
+                parse_destination(value)
+        for value in ("NaN, -94", "34, Infinity", "34, -94, 35, -93", "34, -94|35,-93"):
+            with self.subTest(value=value), self.assertRaises(QuoteUnavailable):
+                parse_destination(value)
+
+    def test_pin_route_requires_the_correct_origin(self):
+        with patch(
+            "delivery.requests.get", return_value=response(matrix_response(origin="De Queen, AR 71832, USA"))
+        ) as http:
+            with self.assertRaisesRegex(QuoteUnavailable, "different starting address"):
+                get_route(parse_destination(PARK_PIN), TEST_KEY, verify_streets=True)
+        http.assert_called_once()
+
     def test_wickes_city_estimate_and_origin_request(self):
         with patch("delivery.requests.get", return_value=response(matrix_response())) as http:
             route = get_route(parse_destination(CITY), TEST_KEY)
@@ -247,6 +284,23 @@ class AppTests(unittest.TestCase):
         self.app.button[0].click().run()
         self.assertFalse(self.app.exception)
 
+    def test_pin_displays_coordinates_and_failed_second_pin_has_no_price(self):
+        with patch("delivery.requests.get", side_effect=[
+            response(matrix_response("Herman Dierks Park, De Queen, AR", meters=1400)),
+            response(matrix_response(status="ZERO_RESULTS")),
+        ]) as http:
+            self.submit(PARK_PIN, 33000.0)
+            self.assertEqual(self.app.metric[0].label, "Delivery Price")
+            self.assertEqual(self.app.metric[0].value, "$25.00")
+            self.assertEqual(self.app.text[0].value, PARK_PIN)
+            self.assertTrue(any("Delivery pin" in item.value for item in self.app.caption))
+            self.assertTrue(any("Paladin time block" in item.value and "60 min" in item.value for item in self.app.markdown))
+
+            self.submit("0, 0", 33000.0)
+            self.assertFalse(self.app.metric)
+            self.assertIn("could not return a driving route", self.app.info[0].value)
+        self.assertEqual(http.call_count, 2)
+
     def test_success_then_edit_error_and_second_success(self):
         with patch("delivery.requests.get", side_effect=[
             response(matrix_response()), requests.Timeout(),
@@ -303,7 +357,7 @@ class AppTests(unittest.TestCase):
             self.assertIn("shipment weight", self.app.info[0].value)
             self.submit("Hwy 84")
             self.assertFalse(self.app.metric)
-            self.assertIn("Try City, ST", self.app.info[0].value)
+            self.assertIn("try City, ST", self.app.info[0].value)
             self.assertFalse(self.app.error)
         http.assert_not_called()
 
