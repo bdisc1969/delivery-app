@@ -312,6 +312,25 @@ def remove_trailing_terms(terms, suffix):
     return terms
 
 
+def landmark_name_matches(entered, returned):
+    names = place_terms(returned)
+    if not entered or not names or entered[0] != names[0]:
+        return False
+    # The map name can contain extra words, such as "Memorial" in a park name.
+    remaining = iter(names)
+    return all(word in remaining for word in entered)
+
+
+def landmark_label_matches(resolved, name, city, state, zip_code):
+    area = re.escape(normalized_label(f"{city}, {state}"))
+    postal = f" {zip_code}" if zip_code else r"(?: [0-9]{5})?"
+    # Match a labeled landmark at a numbered address in the explicitly entered town.
+    match = re.fullmatch(
+        rf"([^,]+), [0-9]+[a-z]? [^,]+, {area}{postal}, usa", normalized_label(resolved)
+    )
+    return bool(match and landmark_name_matches(place_terms(name), match[1]))
+
+
 def find_place_estimate(destination, api_key, city_route=None):
     query = destination.search or destination.text.removesuffix(", USA")
     if ZIP_PATTERN.fullmatch(query):
@@ -359,7 +378,7 @@ def find_place_estimate(destination, api_key, city_route=None):
                 name = next((
                     components[kind][0] for kind in PLACE_TYPES
                     if kind in components
-                    and place_name and place_terms(components[kind][0])[:len(place_name)] == place_name
+                    and landmark_name_matches(place_name, components[kind][0])
                 ), "")
                 if not name:
                     raise QuoteUnavailable(CITY_MISMATCH)
@@ -416,11 +435,15 @@ def get_route(destination, api_key, verify_streets=False):
     # An unpunctuated place search may resolve to the town at the end of the query.
     # Validate the entire label against that user-entered suffix and the entered state.
     if flexible_search:
-        city_suffix_matches = any(
-            city_label_matches(resolved, " ".join(words[index:]), destination.state)
-            for index in range(1, len(words))
-        )
-        city_route = Route(resolved, miles, "city") if city_suffix_matches else None
+        city_route = None
+        for index in range(1, len(words)):
+            name = " ".join(words[:index])
+            city = " ".join(words[index:])
+            if landmark_label_matches(resolved, name, city, destination.state, destination.zip_code):
+                return Route(resolved, miles, "place")
+            if city_label_matches(resolved, city, destination.state):
+                city_route = Route(resolved, miles, "city")
+                break
         if verify_streets:
             try:
                 return find_place_estimate(destination, api_key, city_route)
