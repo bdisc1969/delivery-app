@@ -79,7 +79,7 @@ with inputs:
         placeholder="Street address, City, ST ZIP",
         max_chars=200,
     )
-    st.caption("Enter City, ST for a city estimate.")
+    st.caption("Enter a street address or City, ST.")
     weight = st.number_input(
         "Shipment weight (lbs)", min_value=0.0, value=None, step=100.0, placeholder="Enter weight"
     )
@@ -103,7 +103,7 @@ with result, st.container(border=True, key="quote_result"):
             route = get_route(destination, api_key, verify_streets)
             price, time_block, multiple_trips = calculate_quote(route.miles, weight)
         except QuoteUnavailable as error:
-            st.error(str(error))
+            st.info(str(error))
             if error.destination:
                 st.caption("Google returned this destination")
                 st.text(error.destination)
@@ -111,14 +111,15 @@ with result, st.container(border=True, key="quote_result"):
                 st.caption("Google returned this origin")
                 st.text(error.origin)
         else:
-            label = "Delivery Price (city estimate)" if route.city_estimate else "Delivery Price"
+            label = f"Delivery Price ({route.estimate} estimate)" if route.estimate else "Delivery Price"
             st.metric(label, f"${price:,.2f}")
-            st.caption("Matched address")
+            st.caption("Estimate location" if route.estimate else "Matched address")
             st.text(route.destination)
             st.markdown(f"**Road miles** · {route.miles:,.2f} mi")
-            st.markdown(f"**Paladin time block** · {time_block} min")
-            if route.city_estimate:
-                st.caption("Use a verified street address for a jobsite quote.")
+            block_label = "Estimated Paladin time block" if route.estimate else "Paladin time block"
+            st.markdown(f"**{block_label}** · {time_block} min")
+            if route.estimate:
+                st.caption("Confirm the jobsite address before scheduling.")
             if multiple_trips:
                 st.warning("Multiple trips required. Confirm total schedule time with dispatch.")
             if over_12ft:

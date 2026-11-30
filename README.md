@@ -6,10 +6,11 @@ The app reads `GOOGLE_API_KEY` from Streamlit Secrets. Keep keys in the deployed
 ## Address matching
 
 - The starting address is Bailey Discount Building Supply, 880 East Collin Raye Dr, De Queen, AR 71832. The app checks Google's returned origin before using the route.
-- Enter `City, ST` for a **city estimate**. The app compares the whole returned city label to the requested city and state. It displays the matched location.
-- Enter `House number and street, City, ST ZIP` for a jobsite quote. An incomplete address, a different address, or a routing error leaves the price and time block blank. Dispatch can verify addresses that Google cannot resolve precisely, including some rural addresses with alternate highway names.
-- Distance Matrix returns formatted labels and route distance. It provides no structured address components, partial-match flag, or address-level precision. A successful routing status alone is insufficient to verify a jobsite. See the [Distance Matrix response fields](https://developers.google.com/maps/documentation/distance-matrix/distance-matrix#DistanceMatrixResponse).
-- Street verification uses the Geocoding API and is enabled by default. To send street quotes to dispatch during an outage, set `VERIFY_STREET_ADDRESSES = false` in Streamlit Secrets. Geocoding must return a single, precise (`ROOFTOP`), non-partial street or premise match with the same house number, street, city, state and ZIP. Distance Matrix then routes to that place ID. The app withholds the quote if the routed destination differs. See the [Geocoding response fields](https://developers.google.com/maps/documentation/geocoding/guides-v3/requests-geocoding#Results).
+- Enter a street address with the city, state and ZIP for a jobsite quote. Common street and highway formats also work without a comma before the city.
+- A single non-partial rooftop match for the same house number, street, city, state and ZIP produces a jobsite quote. An interpolated point meeting those same checks produces a **nearby estimate**. Distance Matrix routes to that place ID, and the returned destination must match.
+- When a street or its route cannot be verified, the app asks Distance Matrix for a separate route to the entered city and state. If it returns the same city and state, the app shows a **city estimate** with the location used. Entering `City, ST` goes directly to this estimate. Estimates include a provisional Paladin time block and a prompt to confirm the jobsite before scheduling.
+- If Google cannot route to the entered city, there is no reliable mileage to price. The app shows a short informational message. To use city estimates exclusively during a Geocoding outage, set `VERIFY_STREET_ADDRESSES = false` in Streamlit Secrets.
+- [Google's Geocoding precision and match details](https://developers.google.com/maps/documentation/geocoding/guides-v3/requests-geocoding#Results) provide the verification signals. [Distance Matrix](https://developers.google.com/maps/documentation/distance-matrix/distance-matrix#DistanceMatrixResponse) supplies the road distance and formatted route labels.
 
 ## Existing quote rules
 
