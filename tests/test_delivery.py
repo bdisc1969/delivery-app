@@ -99,6 +99,33 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(route.destination, f"{place} · {CITY_HALL_MATCH}")
         self.assertEqual(http.call_args.kwargs["params"]["destinations"], "place_id:test-wickes-city-hall")
 
+    def test_routed_landmark_can_include_extra_words_in_its_name(self):
+        label = "Herman Dierks Memorial Park, 613 E Haes Ave, De Queen, AR 71832, USA"
+        with patch(
+            "delivery.requests.get", return_value=response(matrix_response(label, meters=1400))
+        ) as http:
+            route = get_route(
+                parse_destination("Herman Dierks Park De Queen AR"), TEST_KEY, verify_streets=True
+            )
+        self.assertEqual((route.estimate, route.destination), ("place", label))
+        http.assert_called_once()
+
+    def test_routed_landmark_must_match_town_state_and_zip(self):
+        unwanted = (
+            "Herman Dierks Memorial Park, 613 E Haes Ave, Wickes, AR 71832, USA",
+            "Herman Dierks Memorial Park, 613 E Haes Ave, De Queen, OK 71832, USA",
+            "Herman Dierks Memorial Park, 613 E Haes Ave, De Queen, AR 71973, USA",
+            "Different Park, 613 E Haes Ave, De Queen, AR 71832, USA",
+        )
+        for label in unwanted:
+            with self.subTest(label=label), patch("delivery.requests.get", side_effect=[
+                response(matrix_response(label)), response({"status": "ZERO_RESULTS"}),
+            ]):
+                with self.assertRaises(QuoteUnavailable):
+                    get_route(
+                        parse_destination("Herman Dierks Park De Queen AR 71832"), TEST_KEY, verify_streets=True
+                    )
+
     def test_town_only_and_zip_only_are_estimates(self):
         zip_label = "Wickes, AR 71973, USA"
         cases = [("Wickes", "locality", zip_label, CITY_MATCH, "city"),
