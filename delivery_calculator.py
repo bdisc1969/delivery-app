@@ -75,11 +75,11 @@ with st.container(key="quote_workspace"):
 
 with inputs:
     raw_destination = st.text_input(
-        "Delivery address, city or pin",
-        placeholder="Street address, City, ST ZIP",
+        "Delivery location",
+        placeholder="Address, place name, town, ZIP or pin",
         max_chars=200,
     )
-    st.caption("Paste pin coordinates as latitude, longitude.")
+    st.caption("Try Bogg Springs Wickes AR, or paste latitude, longitude.")
     weight = st.number_input(
         "Shipment weight (lbs)", min_value=0.0, value=None, step=100.0, placeholder="Enter weight"
     )

@@ -5,6 +5,8 @@ The app reads `GOOGLE_API_KEY` from Streamlit Secrets. Keep keys in the deployed
 
 ## Address matching
 
+The Delivery location field accepts street addresses, landmarks, town names, ZIP codes and map pins. Try a plain search such as `Bogg Springs Wickes AR`. The app shows a **place estimate** for a verified landmark or a **city estimate** if Google resolves just the town entered in the search. Estimates always display the location priced. Add a state or ZIP, or use a map pin, when the search has no clear match.
+
 - The starting address is Bailey Discount Building Supply, 880 East Collin Raye Dr, De Queen, AR 71832. The app checks Google's returned origin before using the route.
 - Paste a decimal map pin as `latitude, longitude`. The app sends the coordinates directly to Distance Matrix and displays the pin used for pricing. Google snaps coordinates to a nearby road, so confirm the truck entrance before scheduling.
 - Enter a street address with the city, state and ZIP for a jobsite quote. Common street and highway formats also work without a comma before the city.
