@@ -9,13 +9,15 @@ The Delivery location field accepts street addresses, landmarks, town names, ZIP
 
 - The starting address is Bailey Discount Building Supply, 880 East Collin Raye Dr, De Queen, AR 71832. The app checks Google's returned origin before using the route.
 - Paste a decimal map pin as `latitude, longitude`. The app sends the coordinates directly to Distance Matrix and displays the pin used for pricing. Google snaps coordinates to a nearby road, so confirm the truck entrance before scheduling.
-- Enter a street address with the city, state and ZIP for a jobsite quote. Common street and highway formats also work without a comma before the city.
-- A single non-partial rooftop match for the same house number, street, city, state and ZIP produces a jobsite quote. An interpolated point meeting those same checks produces a **nearby estimate**. Distance Matrix routes to that place ID, and the returned destination must match.
+- Enter a house number, street and town to start. Common street and highway formats work without a comma before the town. `Dequeen` is recognized as De Queen, Arkansas. A state or ZIP helps distinguish other towns with the same name.
+- A single non-partial rooftop match must agree with the house number, street, town and any supplied state or ZIP. If a town outside De Queen was entered without a state or ZIP, the app labels the resulting route an **address estimate**. An interpolated point meeting the same checks produces a **nearby estimate**. Distance Matrix routes to the matched place ID and the returned destination must agree.
 - When a street or its route cannot be verified, the app asks Distance Matrix for a separate route to the entered city and state. If it returns the same city and state, the app shows a **city estimate** with the location used. Entering `City, ST` goes directly to this estimate. Estimates include a provisional Paladin time block and a prompt to confirm the jobsite before scheduling.
 - If Google cannot route to the entered city, there is no reliable mileage to price. The app shows a short informational message. To use city estimates exclusively during a Geocoding outage, set `VERIFY_STREET_ADDRESSES = false` in Streamlit Secrets.
 - [Google's Geocoding precision and match details](https://developers.google.com/maps/documentation/geocoding/guides-v3/requests-geocoding#Results) provide the verification signals. [Distance Matrix](https://developers.google.com/maps/documentation/distance-matrix/distance-matrix#DistanceMatrixResponse) supplies the road distance and formatted route labels.
 
-## Existing quote rules
+## Quote rules
+
+When shipment weight is unknown, the app shows both conditional prices, up to 33,000 lb and over 33,000 lb. Enter the shipment weight to select the applicable price.
 
 | Item | Rule |
 | --- | --- |

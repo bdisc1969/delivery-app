@@ -2,7 +2,13 @@ from pathlib import Path
 
 import streamlit as st
 
-from delivery import QuoteUnavailable, calculate_quote, get_route, parse_destination
+from delivery import (
+    SINGLE_TRIP_MAX_WEIGHT,
+    QuoteUnavailable,
+    calculate_quote,
+    get_route,
+    parse_destination,
+)
 
 
 ASSETS = Path(__file__).resolve().parent
@@ -79,9 +85,9 @@ with inputs:
         placeholder="Address, place name, town, ZIP or pin",
         max_chars=200,
     )
-    st.caption("Try Bogg Springs Wickes AR, or paste latitude, longitude.")
+    st.caption("Enter an address or town, or paste a map pin.")
     weight = st.number_input(
-        "Shipment weight (lbs)", min_value=0.0, value=None, step=100.0, placeholder="Enter weight"
+        "Shipment weight (lbs)", min_value=0.0, value=None, step=100.0, placeholder="Enter weight if known"
     )
     over_12ft = st.checkbox("Material over 12 ft")
     ride_along = st.checkbox("Ride with a scheduled delivery")
@@ -91,8 +97,6 @@ with result, st.container(border=True, key="quote_result"):
     if submitted:
         try:
             destination = parse_destination(raw_destination)
-            if weight is None:
-                raise QuoteUnavailable("Enter the shipment weight before calculating a delivery price.")
             try:
                 api_key = st.secrets["GOOGLE_API_KEY"]
                 verify_streets = st.secrets.get("VERIFY_STREET_ADDRESSES", True) is True
@@ -101,7 +105,10 @@ with result, st.container(border=True, key="quote_result"):
             if not isinstance(api_key, str) or not api_key.strip():
                 raise QuoteUnavailable("Google routing is unavailable. Ask dispatch to verify the route.")
             route = get_route(destination, api_key, verify_streets)
-            price, time_block, multiple_trips = calculate_quote(route.miles, weight)
+            pricing_weight = SINGLE_TRIP_MAX_WEIGHT if weight is None else weight
+            price, time_block, multiple_trips = calculate_quote(route.miles, pricing_weight)
+            if weight is None:
+                heavier_price, _, _ = calculate_quote(route.miles, SINGLE_TRIP_MAX_WEIGHT + 1)
         except QuoteUnavailable as error:
             st.info(str(error))
             if error.destination:
@@ -112,7 +119,15 @@ with result, st.container(border=True, key="quote_result"):
                 st.text(error.origin)
         else:
             label = f"Delivery Price ({route.estimate} estimate)" if route.estimate else "Delivery Price"
-            st.metric(label, f"${price:,.2f}")
+            if weight is None:
+                limit = f"{SINGLE_TRIP_MAX_WEIGHT:,} lb"
+                st.metric(f"Estimated delivery price · Up to {limit}", f"${price:,.2f}")
+                st.markdown(f"**Over {limit}** · ${heavier_price:,.2f}")
+                st.caption("Enter shipment weight to select the applicable price.")
+                if route.estimate:
+                    st.caption(f"Based on the {route.estimate} match shown below.")
+            else:
+                st.metric(label, f"${price:,.2f}")
             if destination.pin:
                 st.caption("Delivery pin (latitude, longitude)")
             else:

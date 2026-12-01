@@ -50,6 +50,8 @@ COORDINATES_PATTERN = re.compile(rf"({COORDINATE_NUMBER})(?: *, *| +)({COORDINAT
 CITY_PATTERN = re.compile(r"[A-Za-z][A-Za-z .’'-]*")
 LOCALITY_PATTERN = re.compile(r"(.+?)[ ,]+([A-Za-z]{2})(?:[ ,]+([0-9]{5})(?:-([0-9]{4}))?)?")
 STREET_PATTERN = re.compile(r"(\d+[A-Za-z]?) (\S.*)")
+STREET_WITH_OPTIONAL_ZIP = re.compile(r"(.+?)(?:[ ,]+([0-9]{5})(?:-([0-9]{4}))?)?")
+DE_QUEEN = re.compile(r"\bde[ .-]*queen$", re.IGNORECASE)
 ZIP_PATTERN = re.compile(r"([0-9]{5})(?:-[0-9]{4})?")
 STATE_CODES = set(
     "AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO "
@@ -110,6 +112,23 @@ class Route:
     estimate: str = ""
 
 
+def split_street_and_city(address):
+    street, _, city = address.rpartition(",")
+    street, city = street.strip(), city.strip()
+    if not street:
+        city = DE_QUEEN.sub("De Queen", city)
+        split = STREET_AND_CITY.fullmatch(city)
+        if split:
+            street, city = split.group("street", "city")
+        elif city.endswith(" De Queen"):
+            prefix = city.removesuffix(" De Queen")
+            if STREET_PATTERN.fullmatch(prefix):
+                street, city = prefix, "De Queen"
+    if DE_QUEEN.fullmatch(city):
+        city = "De Queen"
+    return street, city
+
+
 def parse_destination(raw):
     if "|" in raw or len(raw) > 200 or any(ord(char) < 32 for char in raw):
         raise QuoteUnavailable(ADDRESS_HELP)
@@ -132,34 +151,38 @@ def parse_destination(raw):
         return Destination(address, "", "", zip_code=postal[1], search=address)
 
     locality = LOCALITY_PATTERN.fullmatch(address)
-    if not locality or locality[2].upper() not in STATE_CODES:
-        # Coordinate-like or incomplete numbered inputs need a usable destination.
-        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9 .’'&,()/\-]*", address) or re.match(
-            r"(?i)^(?:nan|inf(?:inity)?)[ ,]", address
-        ):
-            raise QuoteUnavailable(ADDRESS_HELP)
-        return Destination(address, "", "", search=address)
+    if locality and locality[2].upper() in STATE_CODES:
+        street_city, state, zip_code, zip_suffix = locality.groups(default="")
+        state = state.upper()
+    else:
+        street_city, zip_code, zip_suffix = (
+            STREET_WITH_OPTIONAL_ZIP.fullmatch(address).groups(default="") if address else ("", "", "")
+        )
+        state = ""
 
-    street_city, state, zip_code, zip_suffix = locality.groups(default="")
-    street, _, city = street_city.rpartition(",")
-    street, city = street.strip(), city.strip()
-    if not street:
-        split = STREET_AND_CITY.fullmatch(city)
-        if split:
-            street, city = split.group("street", "city")
-    if not CITY_PATTERN.fullmatch(city):
-        raise QuoteUnavailable(ADDRESS_HELP)
-
-    state = state.upper()
+    street, city = split_street_and_city(street_city)
     street_match = STREET_PATTERN.fullmatch(street)
-    if street_match and zip_code:
+    if street_match and CITY_PATTERN.fullmatch(city):
+        # De Queen is Bailey's home town. Other towns without a state are verified by Google.
+        state = state or ("AR" if city == "De Queen" and not zip_code else "")
         number, route = street_match.groups()
         postal = f"{zip_code}-{zip_suffix}" if zip_suffix else zip_code
-        text = f"{street}, {city}, {state} {postal}, USA"
+        text = ", ".join(part for part in (street, city, " ".join(filter(None, (state, postal))), "USA") if part)
         return Destination(text, city, state, number, route, zip_code, zip_suffix)
-    # Keep a place name ahead of an explicitly typed town, e.g. "City Hall, Wickes, AR".
-    search = address if CITY_PATTERN.fullmatch(street) else ""
-    return Destination(f"{city}, {state}, USA", city, state, zip_code=zip_code, search=search)
+
+    if state and CITY_PATTERN.fullmatch(city):
+        # Keep a place name ahead of an explicitly typed town, e.g. "City Hall, Wickes, AR".
+        search = address if CITY_PATTERN.fullmatch(street) else ""
+        return Destination(f"{city}, {state}, USA", city, state, zip_code=zip_code, search=search)
+
+    # Coordinate-like or incomplete numbered inputs need a usable destination.
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9 .’'&,()/\-]*", address) or re.match(
+        r"(?i)^(?:nan|inf(?:inity)?)[ ,]", address
+    ):
+        raise QuoteUnavailable(ADDRESS_HELP)
+    if not street and city == "De Queen" and not zip_code:
+        return Destination("De Queen, AR, USA", city, "AR")
+    return Destination(address, "", "", search=address)
 
 
 def normalized_label(label):
@@ -236,8 +259,10 @@ def verify_street(destination, api_key):
             and isinstance(place_id, str) and re.fullmatch(r"[A-Za-z0-9_-]+", place_id)
             and normalized_label(city[0]) == normalized_label(destination.city)
             and components["country"][1] == "US"
-            and components["administrative_area_level_1"][1] == destination.state
-            and components["postal_code"][1] == destination.zip_code
+            and components["administrative_area_level_1"][1] in STATE_CODES
+            and (not destination.state or components["administrative_area_level_1"][1] == destination.state)
+            and re.fullmatch(r"[0-9]{5}", components["postal_code"][1])
+            and (not destination.zip_code or components["postal_code"][1] == destination.zip_code)
             and components["street_number"][1].casefold() == destination.number.casefold()
             and street_words(components["route"][0]) == street_words(destination.street)
             and (
@@ -249,7 +274,11 @@ def verify_street(destination, api_key):
         raise QuoteUnavailable(STREET_MISMATCH, label if isinstance(label, str) else "") from None
     if not valid:
         raise QuoteUnavailable(STREET_MISMATCH, label)
-    estimate = "nearby" if precision == "RANGE_INTERPOLATED" else ""
+    estimate = ""
+    if precision == "RANGE_INTERPOLATED":
+        estimate = "nearby"
+    elif not destination.state and not destination.zip_code:
+        estimate = "address"
     return f"place_id:{place_id}", label, estimate
 
 
@@ -418,6 +447,12 @@ def get_route(destination, api_key, verify_streets=False):
                 raise
     if not destination.city:
         raise QuoteUnavailable(CITY_MISMATCH)
+    if not destination.state:
+        if not verify_streets:
+            raise QuoteUnavailable(CITY_MISMATCH)
+        # If a street could not be verified, look up just the named town and any supplied ZIP.
+        town = " ".join(filter(None, (destination.city, destination.zip_code)))
+        return find_place_estimate(Destination(town, "", "", zip_code=destination.zip_code, search=town), api_key)
 
     # Route separately to the city. Never price a rejected street match.
     city_address = f"{destination.city}, {destination.state}, USA"
