@@ -11,6 +11,8 @@ CITY = "Wickes, AR"
 CITY_MATCH = CITY + ", USA"
 CITY_HALL = "132 Highway 278 E, Wickes, AR 71973"
 CITY_HALL_MATCH = "132 Hwy 278 E, Wickes, AR 71973, USA"
+DE_QUEEN_HALL = "220 NORTH 2ND ST DEQUEEN"
+DE_QUEEN_HALL_MATCH = "220 N 2nd St, De Queen, AR 71832, USA"
 ORIGIN_MATCH = "880 E Collin Raye Dr, De Queen, AR 71832, USA"
 TEST_KEY = "fake-key-for-tests"
 PARK_PIN = "34.04191, -94.33225"
@@ -48,6 +50,23 @@ def geocode_response():
             ],
         }],
     }
+
+
+def de_queen_geocode():
+    data = geocode_response()
+    match = data["results"][0]
+    match.update(formatted_address=DE_QUEEN_HALL_MATCH, place_id="test-de-queen-city-hall")
+    changes = {
+        "street_number": "220",
+        "route": "N 2nd St",
+        "locality": "De Queen",
+        "postal_code": "71832",
+    }
+    for component in match["address_components"]:
+        kind = component["types"][0]
+        if kind in changes:
+            component.update(long_name=changes[kind], short_name=changes[kind])
+    return data
 
 
 def general_geocode(kind, label, name=""):
@@ -237,6 +256,44 @@ class RouteTests(unittest.TestCase):
                 self.assertEqual(destination.street, street)
                 self.assertEqual(destination.city, city)
                 self.assertIn(f", {city}, AR ", destination.text)
+
+    def test_dequeen_street_without_state_or_zip_can_be_verified(self):
+        for entered in (DE_QUEEN_HALL, "220 N 2nd St, DEQUEEN", "220 N 2nd St De Queen AR"):
+            with self.subTest(entered=entered), patch("delivery.requests.get", side_effect=[
+                response(de_queen_geocode()), response(matrix_response(DE_QUEEN_HALL_MATCH, meters=2527)),
+            ]) as http:
+                route = get_route(parse_destination(entered), TEST_KEY, verify_streets=True)
+                self.assertEqual((route.destination, route.estimate), (DE_QUEEN_HALL_MATCH, ""))
+                self.assertIn(", De Queen, AR, USA", http.call_args_list[0].kwargs["params"]["address"])
+                self.assertEqual(http.call_args.kwargs["params"]["destinations"], "place_id:test-de-queen-city-hall")
+
+    def test_dequeen_unverified_street_uses_separate_city_route(self):
+        city = "De Queen, AR, USA"
+        for street in ("999 W Haes Avenue DeQueen", "999 W Haes Avenue DeQueen AR"):
+            with self.subTest(street=street), patch("delivery.requests.get", side_effect=[
+                response(de_queen_geocode()), response(matrix_response(city, meters=2736)),
+            ]) as http:
+                route = get_route(parse_destination(street), TEST_KEY, verify_streets=True)
+                self.assertEqual((route.destination, route.estimate), (city, "city"))
+                self.assertEqual(http.call_args.kwargs["params"]["destinations"], city)
+
+    def test_other_town_without_state_or_zip_requires_a_unique_match_and_shows_estimate(self):
+        entry = "132 Highway 278 E Wickes"
+        with patch("delivery.requests.get", side_effect=[
+            response(geocode_response()), response(matrix_response(CITY_HALL_MATCH)),
+        ]) as http:
+            route = get_route(parse_destination(entry), TEST_KEY, verify_streets=True)
+        self.assertEqual((route.destination, route.estimate), (CITY_HALL_MATCH, "address"))
+        self.assertEqual(http.call_args_list[0].kwargs["params"]["address"], "132 Highway 278 E, Wickes, USA")
+
+        ambiguous = geocode_response()
+        ambiguous["results"].append(ambiguous["results"][0].copy())
+        with patch("delivery.requests.get", side_effect=[
+            response(ambiguous), response(general_geocode("locality", CITY_MATCH)),
+            response(matrix_response()),
+        ]):
+            route = get_route(parse_destination(entry), TEST_KEY, verify_streets=True)
+        self.assertEqual((route.destination, route.estimate), (CITY_MATCH, "city"))
 
     def test_incomplete_highway_uses_only_the_city(self):
         for address in ("Hwy 84, Wickes, AR 71973", "HWY 84 WICKES AR 71973", "Wickes AR 71973"):
@@ -464,12 +521,37 @@ class AppTests(unittest.TestCase):
         http.assert_called_once()
         self.assertTrue(http.call_args.args[0].endswith("/distancematrix/json"))
 
-    def test_blank_weight_and_no_usable_city_show_a_helpful_message(self):
-        with patch("delivery.requests.get") as http:
-            self.submit(CITY, None)
+    def test_counter_can_price_local_street_before_weight_is_known(self):
+        with patch("delivery.requests.get", side_effect=[
+            response(de_queen_geocode()), response(matrix_response(DE_QUEEN_HALL_MATCH, meters=2527)),
+            response(de_queen_geocode()), response(matrix_response(DE_QUEEN_HALL_MATCH, meters=2527)),
+        ]):
+            self.submit(DE_QUEEN_HALL, None)
+            self.assertEqual(self.app.metric[0].label, "Estimated delivery price · Up to 33,000 lb")
+            self.assertEqual(self.app.metric[0].value, "$25.00")
+            self.assertEqual(self.app.text[0].value, DE_QUEEN_HALL_MATCH)
+            self.assertTrue(any("Over 33,000 lb" in item.value and "$37.50" in item.value for item in self.app.markdown))
+            self.assertTrue(any("Enter shipment weight" in item.value for item in self.app.caption))
+            self.assertFalse(self.app.warning)
+
+            self.app.number_input[0].set_value(33001.0).run()
             self.assertFalse(self.app.metric)
-            self.assertIn("shipment weight", self.app.info[0].value)
-            self.submit("")
+            self.submit(DE_QUEEN_HALL, 33001.0)
+            self.assertEqual(self.app.metric[0].label, "Delivery Price")
+            self.assertEqual(self.app.metric[0].value, "$37.50")
+            self.assertTrue(any("Multiple trips" in item.value for item in self.app.warning))
+
+    def test_blank_weight_city_estimate_identifies_location_precision(self):
+        with patch("delivery.requests.get", return_value=response(matrix_response())):
+            self.submit(CITY, None)
+        self.assertEqual(self.app.metric[0].value, "$60.11")
+        self.assertEqual(self.app.text[0].value, CITY_MATCH)
+        self.assertTrue(any("Over 33,000 lb" in item.value and "$90.16" in item.value for item in self.app.markdown))
+        self.assertTrue(any("city match" in item.value for item in self.app.caption))
+
+    def test_no_usable_city_shows_a_helpful_message(self):
+        with patch("delivery.requests.get") as http:
+            self.submit("", None)
             self.assertFalse(self.app.metric)
             self.assertIn("Enter an address, place name", self.app.info[0].value)
             self.assertFalse(self.app.error)
