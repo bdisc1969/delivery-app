@@ -13,6 +13,9 @@ CITY_HALL = "132 Highway 278 E, Wickes, AR 71973"
 CITY_HALL_MATCH = "132 Hwy 278 E, Wickes, AR 71973, USA"
 DE_QUEEN_HALL = "220 NORTH 2ND ST DEQUEEN"
 DE_QUEEN_HALL_MATCH = "220 N 2nd St, De Queen, AR 71832, USA"
+GILLHAM_ENTRY = "1234 south second street gilliam ar 71841"
+GILLHAM_TOWN = "Gillham, AR 71841, USA"
+GILLHAM_ADDRESS = "1234 S 2nd St, " + GILLHAM_TOWN
 ORIGIN_MATCH = "880 E Collin Raye Dr, De Queen, AR 71832, USA"
 TEST_KEY = "fake-key-for-tests"
 PARK_PIN = "34.04191, -94.33225"
@@ -82,6 +85,18 @@ def general_geocode(kind, label, name=""):
             "long_name": name, "short_name": name, "types": ["premise"]
         })
     return {"status": "OK", "results": [result]}
+
+
+def gillham_geocode():
+    data = geocode_response()
+    match = data["results"][0]
+    match.update(formatted_address=GILLHAM_ADDRESS, place_id="test-gillham-address")
+    changes = {"street_number": "1234", "route": "S 2nd St", "locality": "Gillham", "postal_code": "71841"}
+    for component in match["address_components"]:
+        kind = component["types"][0]
+        if kind in changes:
+            component.update(long_name=changes[kind], short_name=changes[kind])
+    return data
 
 
 def response(body):
@@ -377,6 +392,27 @@ class RouteTests(unittest.TestCase):
                 self.assertEqual(http.call_args.kwargs["params"]["destinations"], CITY_MATCH)
                 self.assertEqual(http.call_count, 3)
 
+    def test_corrected_town_requires_the_entered_state_and_zip(self):
+        for town in ("Gillham, AR, USA", "Gillham, AR 71842, USA", "Gillham, OK 71841, USA"):
+            with self.subTest(town=town), patch("delivery.requests.get", side_effect=[
+                response({"status": "ZERO_RESULTS"}), response(matrix_response(town)),
+            ]) as http:
+                with self.assertRaises(QuoteUnavailable) as caught:
+                    get_route(parse_destination(GILLHAM_ENTRY), TEST_KEY, verify_streets=True)
+                self.assertFalse(caught.exception.suggestion)
+                self.assertEqual(http.call_count, 2)
+
+    def test_google_street_suggestion_survives_unavailable_city_pricing(self):
+        data = gillham_geocode()
+        data["results"][0]["partial_match"] = True
+        with patch("delivery.requests.get", side_effect=[
+            response(data), response(matrix_response(status="ZERO_RESULTS")),
+        ]) as http:
+            with self.assertRaises(QuoteUnavailable) as caught:
+                get_route(parse_destination(GILLHAM_ENTRY), TEST_KEY, verify_streets=True)
+            self.assertEqual(caught.exception.suggestion, GILLHAM_ADDRESS)
+            self.assertEqual(http.call_count, 2)
+
     def test_unexpected_origin_or_city_cannot_produce_a_price(self):
         cases = [
             (CITY, [matrix_response(origin="De Queen, AR 71832, USA")]),
@@ -569,6 +605,38 @@ class AppTests(unittest.TestCase):
         self.assertTrue(any("Confirm the jobsite address" in item.value for item in self.app.caption))
         self.assertFalse(self.app.error)
         self.assertIn("132 HWY 278 E, WICKES", http.call_args_list[0].kwargs["params"]["address"])
+
+    def test_cashier_can_use_a_corrected_address_and_requote(self):
+        with patch("delivery.requests.get", side_effect=[
+            response({"status": "ZERO_RESULTS"}), response(matrix_response(GILLHAM_TOWN)),
+            response(gillham_geocode()), response(gillham_geocode()),
+            response(matrix_response(GILLHAM_ADDRESS, meters=16093)),
+        ]) as http:
+            self.submit(GILLHAM_ENTRY, 33001.0)
+            self.assertEqual(self.app.metric[0].label, "Delivery Price (city estimate)")
+            self.assertEqual([item.value for item in self.app.text], [GILLHAM_ADDRESS, GILLHAM_TOWN])
+            self.assertEqual(self.app.button[1].label, "Use suggested address")
+            self.app.button[1].click().run()
+            self.assertFalse(self.app.exception)
+            self.assertEqual(self.app.text_input[0].value, GILLHAM_ADDRESS)
+            self.assertEqual(self.app.number_input[0].value, 33001.0)
+            self.assertEqual(self.app.metric[0].label, "Delivery Price")
+            self.assertEqual(self.app.metric[0].value, "$63.87")
+            self.assertEqual(self.app.text[0].value, GILLHAM_ADDRESS)
+            self.assertEqual(len(self.app.button), 1)
+        self.assertIn("1234 s 2nd st, Gillham, AR 71841", http.call_args_list[2].kwargs["params"]["address"])
+        self.assertEqual(http.call_args.kwargs["params"]["destinations"], "place_id:test-gillham-address")
+
+    def test_cashier_gets_city_estimate_when_corrected_street_is_unverified(self):
+        with patch("delivery.requests.get", side_effect=[
+            response({"status": "ZERO_RESULTS"}), response(matrix_response(GILLHAM_TOWN)),
+            response({"status": "ZERO_RESULTS"}),
+        ]):
+            self.submit(GILLHAM_ENTRY)
+        self.assertEqual(self.app.metric[0].label, "Delivery Price (city estimate)")
+        self.assertEqual([item.value for item in self.app.text], [GILLHAM_TOWN])
+        self.assertIn("Suggested town for estimate", [item.value for item in self.app.caption])
+        self.assertEqual(len(self.app.button), 1)
 
     def test_nearby_estimate_explains_when_to_confirm_the_address(self):
         data = geocode_response()
