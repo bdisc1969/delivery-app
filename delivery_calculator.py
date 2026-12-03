@@ -13,6 +13,18 @@ from delivery import (
 
 ASSETS = Path(__file__).resolve().parent
 
+
+def use_suggested_address(address):
+    st.session_state.delivery_location = address
+    st.session_state.requote_suggested_address = True
+
+
+def show_suggested_address(address):
+    st.caption("Suggested address")
+    st.text(address)
+    st.button("Use suggested address", on_click=use_suggested_address, args=(address,))
+
+
 st.set_page_config(page_title="Bailey Delivery Quote", layout="wide")
 st.markdown(
     """
@@ -84,6 +96,7 @@ with inputs:
         "Delivery location",
         placeholder="Address, place name, town, ZIP or pin",
         max_chars=200,
+        key="delivery_location",
     )
     st.caption("Enter an address or town, or paste a map pin.")
     weight = st.number_input(
@@ -93,8 +106,9 @@ with inputs:
     ride_along = st.checkbox("Ride with a scheduled delivery")
     submitted = st.button("Calculate delivery price", type="primary")
 
+requote_suggested_address = st.session_state.pop("requote_suggested_address", False)
 with result, st.container(border=True, key="quote_result"):
-    if submitted:
+    if submitted or requote_suggested_address:
         try:
             destination = parse_destination(raw_destination)
             try:
@@ -111,13 +125,17 @@ with result, st.container(border=True, key="quote_result"):
                 heavier_price, _, _ = calculate_quote(route.miles, SINGLE_TRIP_MAX_WEIGHT + 1)
         except QuoteUnavailable as error:
             st.info(str(error))
-            if error.destination:
+            if error.suggestion:
+                show_suggested_address(error.suggestion)
+            elif error.destination:
                 st.caption("Google returned this destination")
                 st.text(error.destination)
             if error.origin:
                 st.caption("Google returned this origin")
                 st.text(error.origin)
         else:
+            if route.suggestion:
+                show_suggested_address(route.suggestion)
             label = f"Delivery Price ({route.estimate} estimate)" if route.estimate else "Delivery Price"
             if weight is None:
                 limit = f"{SINGLE_TRIP_MAX_WEIGHT:,} lb"
@@ -130,13 +148,17 @@ with result, st.container(border=True, key="quote_result"):
                 st.metric(label, f"${price:,.2f}")
             if destination.pin:
                 st.caption("Delivery pin (latitude, longitude)")
+            elif destination.street and route.estimate == "city" and not route.suggestion:
+                st.caption("Suggested town for estimate")
             else:
                 st.caption("Estimate location" if route.estimate else "Matched address")
             st.text(route.destination)
             st.markdown(f"**Road miles** · {route.miles:,.2f} mi")
             block_label = "Estimated Paladin time block" if route.estimate else "Paladin time block"
             st.markdown(f"**{block_label}** · {time_block} min")
-            if route.estimate:
+            if destination.street and route.estimate == "city" and not route.suggestion:
+                st.caption("Confirm the jobsite address before scheduling, or paste a map pin to recalculate.")
+            elif route.estimate:
                 st.caption("Confirm the jobsite address before scheduling.")
             if destination.pin:
                 st.caption("Confirm the truck entrance before scheduling.")
