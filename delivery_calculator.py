@@ -5,6 +5,7 @@ import streamlit as st
 from delivery import (
     SINGLE_TRIP_MAX_WEIGHT,
     QuoteUnavailable,
+    Route,
     calculate_quote,
     get_route,
     parse_destination,
@@ -105,20 +106,31 @@ with inputs:
     over_12ft = st.checkbox("Material over 12 ft")
     ride_along = st.checkbox("Ride with a scheduled delivery")
     submitted = st.button("Calculate delivery price", type="primary")
+    with st.expander("Quote using road miles"):
+        manual_miles = st.number_input(
+            "One-way road miles from Bailey", min_value=0.0, value=None, step=0.1, format="%.2f",
+        )
+        use_road_miles = st.button("Calculate from road miles")
 
 requote_suggested_address = st.session_state.pop("requote_suggested_address", False)
 with result, st.container(border=True, key="quote_result"):
-    if submitted or requote_suggested_address:
+    if submitted or requote_suggested_address or use_road_miles:
         try:
-            destination = parse_destination(raw_destination)
-            try:
-                api_key = st.secrets["GOOGLE_API_KEY"]
-                verify_streets = st.secrets.get("VERIFY_STREET_ADDRESSES", True) is True
-            except (FileNotFoundError, KeyError):
-                raise QuoteUnavailable("Google routing is unavailable. Ask dispatch to verify the route.") from None
-            if not isinstance(api_key, str) or not api_key.strip():
-                raise QuoteUnavailable("Google routing is unavailable. Ask dispatch to verify the route.")
-            route = get_route(destination, api_key, verify_streets)
+            destination = None
+            if use_road_miles:
+                if manual_miles is None:
+                    raise QuoteUnavailable("Enter the one-way road miles from Bailey.")
+                route = Route(raw_destination.strip() or "Mileage entered at the counter", manual_miles, "manual mileage")
+            else:
+                destination = parse_destination(raw_destination)
+                try:
+                    api_key = st.secrets["GOOGLE_API_KEY"]
+                    verify_streets = st.secrets.get("VERIFY_STREET_ADDRESSES", True) is True
+                except (FileNotFoundError, KeyError):
+                    raise QuoteUnavailable("Google routing is unavailable.") from None
+                if not isinstance(api_key, str) or not api_key.strip():
+                    raise QuoteUnavailable("Google routing is unavailable.")
+                route = get_route(destination, api_key, verify_streets)
             pricing_weight = SINGLE_TRIP_MAX_WEIGHT if weight is None else weight
             price, time_block, multiple_trips = calculate_quote(route.miles, pricing_weight)
             if weight is None:
@@ -133,20 +145,23 @@ with result, st.container(border=True, key="quote_result"):
             if error.origin:
                 st.caption("Google returned this origin")
                 st.text(error.origin)
+            if not use_road_miles:
+                st.caption("Try just the town or ZIP for an estimate, or open Quote using road miles.")
         else:
             if route.suggestion:
                 show_suggested_address(route.suggestion)
             label = f"Delivery Price ({route.estimate} estimate)" if route.estimate else "Delivery Price"
             if weight is None:
                 limit = f"{SINGLE_TRIP_MAX_WEIGHT:,} lb"
-                st.metric(f"Estimated delivery price · Up to {limit}", f"${price:,.2f}")
+                estimate_label = f" ({route.estimate})" if route.estimate else ""
+                st.metric(f"Estimated delivery price{estimate_label} · Up to {limit}", f"${price:,.2f}")
                 st.markdown(f"**Over {limit}** · ${heavier_price:,.2f}")
                 st.caption("Enter shipment weight to select the applicable price.")
-                if route.estimate:
-                    st.caption(f"Based on the {route.estimate} match shown below.")
             else:
                 st.metric(label, f"${price:,.2f}")
-            if destination.pin:
+            if use_road_miles:
+                st.caption("Mileage supplied at the counter")
+            elif destination.pin:
                 st.caption("Delivery pin (latitude, longitude)")
             elif destination.street and route.estimate == "city" and not route.suggestion:
                 st.caption("Suggested town for estimate")
@@ -156,11 +171,11 @@ with result, st.container(border=True, key="quote_result"):
             st.markdown(f"**Road miles** · {route.miles:,.2f} mi")
             block_label = "Estimated Paladin time block" if route.estimate else "Paladin time block"
             st.markdown(f"**{block_label}** · {time_block} min")
-            if destination.street and route.estimate == "city" and not route.suggestion:
+            if destination and destination.street and route.estimate == "city" and not route.suggestion:
                 st.caption("Confirm the jobsite address before scheduling, or paste a map pin to recalculate.")
             elif route.estimate:
                 st.caption("Confirm the jobsite address before scheduling.")
-            if destination.pin:
+            if destination and destination.pin:
                 st.caption("Confirm the truck entrance before scheduling.")
             if multiple_trips:
                 st.warning("Multiple trips required. Confirm total schedule time with dispatch.")

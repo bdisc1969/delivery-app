@@ -16,6 +16,9 @@ DE_QUEEN_HALL_MATCH = "220 N 2nd St, De Queen, AR 71832, USA"
 GILLHAM_ENTRY = "1234 south second street gilliam ar 71841"
 GILLHAM_TOWN = "Gillham, AR 71841, USA"
 GILLHAM_ADDRESS = "1234 S 2nd St, " + GILLHAM_TOWN
+LOCKESBURG_ENTRY = "1234 north park lockesburg ar 71846"
+LOCKESBURG_TOWN = "Lockesburg, AR 71846, USA"
+LOCKESBURG_ADDRESS = "1234 N Park Ave, " + LOCKESBURG_TOWN
 ORIGIN_MATCH = "880 E Collin Raye Dr, De Queen, AR 71832, USA"
 TEST_KEY = "fake-key-for-tests"
 PARK_PIN = "34.04191, -94.33225"
@@ -88,10 +91,14 @@ def general_geocode(kind, label, name=""):
 
 
 def gillham_geocode():
+    return street_geocode(GILLHAM_ADDRESS, "S 2nd St", "Gillham", "71841")
+
+
+def street_geocode(label, street, city, zip_code):
     data = geocode_response()
     match = data["results"][0]
-    match.update(formatted_address=GILLHAM_ADDRESS, place_id="test-gillham-address")
-    changes = {"street_number": "1234", "route": "S 2nd St", "locality": "Gillham", "postal_code": "71841"}
+    match.update(formatted_address=label, place_id="test-local-address")
+    changes = {"street_number": "1234", "route": street, "locality": city, "postal_code": zip_code}
     for component in match["address_components"]:
         kind = component["types"][0]
         if kind in changes:
@@ -154,6 +161,7 @@ class RouteTests(unittest.TestCase):
         for label in unwanted:
             with self.subTest(label=label), patch("delivery.requests.get", side_effect=[
                 response(matrix_response(label)), response({"status": "ZERO_RESULTS"}),
+                response(matrix_response(LOCKESBURG_TOWN)),
             ]):
                 with self.assertRaises(QuoteUnavailable):
                     get_route(
@@ -170,6 +178,13 @@ class RouteTests(unittest.TestCase):
             ]):
                 route = get_route(parse_destination(query), TEST_KEY, verify_streets=True)
             self.assertEqual((route.estimate, route.destination), (estimate, routed))
+
+    def test_zip_only_still_prices_if_geocoding_is_unavailable(self):
+        with patch("delivery.requests.get", side_effect=[
+            response({"status": "REQUEST_DENIED"}), response(matrix_response(LOCKESBURG_TOWN)),
+        ]):
+            route = get_route(parse_destination("71846"), TEST_KEY, verify_streets=True)
+        self.assertEqual((route.estimate, route.destination), ("ZIP code", LOCKESBURG_TOWN))
 
     def test_unroutable_place_text_can_still_verify_town(self):
         with patch("delivery.requests.get", side_effect=[
@@ -395,23 +410,46 @@ class RouteTests(unittest.TestCase):
     def test_corrected_town_requires_the_entered_state_and_zip(self):
         for town in ("Gillham, AR, USA", "Gillham, AR 71842, USA", "Gillham, OK 71841, USA"):
             with self.subTest(town=town), patch("delivery.requests.get", side_effect=[
-                response({"status": "ZERO_RESULTS"}), response(matrix_response(town)),
+                response({"status": "ZERO_RESULTS"}), response(matrix_response(town)), response(matrix_response(town)),
             ]) as http:
                 with self.assertRaises(QuoteUnavailable) as caught:
                     get_route(parse_destination(GILLHAM_ENTRY), TEST_KEY, verify_streets=True)
                 self.assertFalse(caught.exception.suggestion)
-                self.assertEqual(http.call_count, 2)
+                self.assertEqual(http.call_count, 3)
 
     def test_google_street_suggestion_survives_unavailable_city_pricing(self):
         data = gillham_geocode()
         data["results"][0]["partial_match"] = True
         with patch("delivery.requests.get", side_effect=[
-            response(data), response(matrix_response(status="ZERO_RESULTS")),
+            response(data), response(matrix_response(status="ZERO_RESULTS")), response(matrix_response(status="ZERO_RESULTS")),
         ]) as http:
             with self.assertRaises(QuoteUnavailable) as caught:
                 get_route(parse_destination(GILLHAM_ENTRY), TEST_KEY, verify_streets=True)
             self.assertEqual(caught.exception.suggestion, GILLHAM_ADDRESS)
-            self.assertEqual(http.call_count, 2)
+            self.assertEqual(http.call_count, 3)
+
+    def test_loose_address_can_use_a_checked_matrix_match_when_geocoding_is_unavailable(self):
+        with patch("delivery.requests.get", side_effect=[
+            response({"status": "REQUEST_DENIED"}), response(matrix_response(LOCKESBURG_ADDRESS)),
+        ]):
+            route = get_route(parse_destination(LOCKESBURG_ENTRY), TEST_KEY, verify_streets=True)
+        self.assertEqual((route.destination, route.estimate, route.suggestion), (LOCKESBURG_ADDRESS, "address", LOCKESBURG_ADDRESS))
+
+    def test_loose_address_routes_to_its_town_without_a_zip(self):
+        with patch("delivery.requests.get", side_effect=[
+            response({"status": "ZERO_RESULTS"}), response(matrix_response(LOCKESBURG_TOWN)),
+        ]):
+            route = get_route(parse_destination(LOCKESBURG_ENTRY.removesuffix(" ar 71846")), TEST_KEY, verify_streets=True)
+        self.assertEqual((route.destination, route.estimate), (LOCKESBURG_TOWN, "city"))
+
+    def test_loose_address_cannot_price_a_different_house_or_zip(self):
+        for address, town in ((LOCKESBURG_ADDRESS.replace("1234", "1235"), "Lockesburg, AR 71832, USA"),
+                              (LOCKESBURG_ADDRESS.replace("71846", "71832"), "Lockesburg, OK 71846, USA")):
+            with self.subTest(address=address), patch("delivery.requests.get", side_effect=[
+                response({"status": "ZERO_RESULTS"}), response(matrix_response(address)), response(matrix_response(town)),
+            ]):
+                with self.assertRaises(QuoteUnavailable):
+                    get_route(parse_destination(LOCKESBURG_ENTRY), TEST_KEY, verify_streets=True)
 
     def test_unexpected_origin_or_city_cannot_produce_a_price(self):
         cases = [
@@ -419,7 +457,8 @@ class RouteTests(unittest.TestCase):
             (CITY, [matrix_response(destination="Wickes, OK, USA")]),
             (CITY, [matrix_response(destination=CITY_HALL_MATCH)]),
             (CITY_HALL, [geocode_response(), matrix_response(CITY_HALL_MATCH, origin="De Queen, AR 71832, USA")]),
-            (CITY_HALL, [{"status": "ZERO_RESULTS"}, matrix_response(destination="Wickes, OK, USA")]),
+            (CITY_HALL, [{"status": "ZERO_RESULTS"}, matrix_response(destination="Wickes, OK, USA"),
+                         matrix_response(destination="Wickes, OK 71973, USA")]),
         ]
         for address, bodies in cases:
             with self.subTest(address=address, bodies=len(bodies)), patch(
@@ -480,6 +519,9 @@ class AppTests(unittest.TestCase):
         self.app.number_input[0].set_value(weight)
         self.app.button[0].click().run()
         self.assertFalse(self.app.exception)
+
+    def button(self, label):
+        return next(item for item in self.app.button if item.label == label)
 
     def test_cashier_place_query_shows_a_price_and_estimate_location(self):
         with patch("delivery.requests.get", side_effect=[
@@ -583,7 +625,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.app.metric[0].value, "$60.11")
         self.assertEqual(self.app.text[0].value, CITY_MATCH)
         self.assertTrue(any("Over 33,000 lb" in item.value and "$90.16" in item.value for item in self.app.markdown))
-        self.assertTrue(any("city match" in item.value for item in self.app.caption))
+        self.assertIn("(city)", self.app.metric[0].label)
 
     def test_no_usable_city_shows_a_helpful_message(self):
         with patch("delivery.requests.get") as http:
@@ -615,17 +657,16 @@ class AppTests(unittest.TestCase):
             self.submit(GILLHAM_ENTRY, 33001.0)
             self.assertEqual(self.app.metric[0].label, "Delivery Price (city estimate)")
             self.assertEqual([item.value for item in self.app.text], [GILLHAM_ADDRESS, GILLHAM_TOWN])
-            self.assertEqual(self.app.button[1].label, "Use suggested address")
-            self.app.button[1].click().run()
+            self.button("Use suggested address").click().run()
             self.assertFalse(self.app.exception)
             self.assertEqual(self.app.text_input[0].value, GILLHAM_ADDRESS)
             self.assertEqual(self.app.number_input[0].value, 33001.0)
             self.assertEqual(self.app.metric[0].label, "Delivery Price")
             self.assertEqual(self.app.metric[0].value, "$63.87")
             self.assertEqual(self.app.text[0].value, GILLHAM_ADDRESS)
-            self.assertEqual(len(self.app.button), 1)
+            self.assertNotIn("Use suggested address", [item.label for item in self.app.button])
         self.assertIn("1234 s 2nd st, Gillham, AR 71841", http.call_args_list[2].kwargs["params"]["address"])
-        self.assertEqual(http.call_args.kwargs["params"]["destinations"], "place_id:test-gillham-address")
+        self.assertEqual(http.call_args.kwargs["params"]["destinations"], "place_id:test-local-address")
 
     def test_cashier_gets_city_estimate_when_corrected_street_is_unverified(self):
         with patch("delivery.requests.get", side_effect=[
@@ -636,7 +677,41 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.app.metric[0].label, "Delivery Price (city estimate)")
         self.assertEqual([item.value for item in self.app.text], [GILLHAM_TOWN])
         self.assertIn("Suggested town for estimate", [item.value for item in self.app.caption])
-        self.assertEqual(len(self.app.button), 1)
+        self.assertNotIn("Use suggested address", [item.label for item in self.app.button])
+
+    def test_missing_street_suffix_uses_the_matched_address_with_blank_weight(self):
+        with patch("delivery.requests.get", side_effect=[
+            response(street_geocode(LOCKESBURG_ADDRESS, "N Park Ave", "Lockesburg", "71846")),
+            response(matrix_response(LOCKESBURG_ADDRESS, meters=16093)),
+        ]):
+            self.submit(LOCKESBURG_ENTRY, None)
+        self.assertEqual(self.app.metric[0].value, "$42.58")
+        self.assertEqual(self.app.text[0].value, LOCKESBURG_ADDRESS)
+        self.assertTrue(any("$63.87" in item.value for item in self.app.markdown))
+
+    def test_missing_street_suffix_uses_zip_if_neither_service_finds_the_street(self):
+        with patch("delivery.requests.get", side_effect=[
+            response({"status": "ZERO_RESULTS"}), response(matrix_response(status="NOT_FOUND")),
+            response(matrix_response(LOCKESBURG_TOWN, meters=16093)),
+        ]) as http:
+            self.submit(LOCKESBURG_ENTRY, None)
+        self.assertIn("ZIP code", self.app.metric[0].label)
+        self.assertEqual(self.app.metric[0].value, "$42.58")
+        self.assertEqual(self.app.text[0].value, LOCKESBURG_TOWN)
+        self.assertEqual(http.call_args.kwargs["params"]["destinations"], "AR 71846, USA")
+
+    def test_road_miles_gives_both_prices_without_google(self):
+        with patch("delivery.requests.get", side_effect=requests.Timeout()) as http:
+            self.submit(LOCKESBURG_ENTRY, None)
+            self.assertFalse(self.app.metric)
+            calls = http.call_count
+            self.app.number_input[1].set_value(10.0)
+            self.button("Calculate from road miles").click().run()
+            self.assertFalse(self.app.exception)
+            self.assertEqual(http.call_count, calls)
+        self.assertIn("manual mileage", self.app.metric[0].label)
+        self.assertEqual(self.app.metric[0].value, "$42.58")
+        self.assertTrue(any("$63.87" in item.value for item in self.app.markdown))
 
     def test_nearby_estimate_explains_when_to_confirm_the_address(self):
         data = geocode_response()
