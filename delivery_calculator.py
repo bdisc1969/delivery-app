@@ -64,12 +64,13 @@ st.markdown(
         font-size: clamp(2.25rem, 5vw, 3.25rem);
         font-weight: 700;
     }
-    /* Streamlit sends edits on Enter or blur. Hide the prior price while a field is being edited. */
-    .st-key-quote_workspace:has([data-testid="stTextInput"] input:focus)
+    /* Enter leaves focus in the field. Only hide stale quotes during pending edits.
+       Text has a character count plus the apply hint. Numbers only have the hint. */
+    .st-key-quote_workspace:has([data-testid="stTextInput"] [data-testid="InputInstructions"] span + span)
         .st-key-quote_result:has([data-testid="stMetricValue"]),
-    .st-key-quote_workspace:has([data-testid="stNumberInput"] input:focus)
+    .st-key-quote_workspace:has([data-testid="stNumberInput"] [data-testid="InputInstructions"] span)
         .st-key-quote_result:has([data-testid="stMetricValue"]) {
-        visibility: hidden;
+        display: none;
     }
     @media (max-width: 760px) {
         .st-key-quote_workspace > [data-testid="stVerticalBlock"]
