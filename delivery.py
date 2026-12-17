@@ -677,7 +677,7 @@ def get_route(destination, api_key, verify_streets=False):
         except QuoteUnavailable as zip_error:
             zip_error.suggestion = suggestion
             raise
-    if not suggestion and destination.street and destination.city and verify_streets and route.estimate == "city":
+    if destination.street and destination.city and verify_streets and route.estimate in {"city", "ZIP code"}:
         corrected_city = city_for_zip(route.destination, destination)
         if corrected_city and normalized_label(corrected_city) != normalized_label(destination.city):
             street = " ".join(street_words(destination.street))
@@ -689,8 +689,14 @@ def get_route(destination, api_key, verify_streets=False):
                 text=f"{destination.number} {street}, {corrected_city}, {destination.state} {postal}, USA",
             )
             try:
-                _, suggestion, _, _ = verify_street(corrected, api_key)
-            except QuoteUnavailable:
+                target, suggestion, _, _ = verify_street(corrected, api_key)
+                resolved, miles = checked_route(target, api_key)
+                if normalized_label(resolved) == normalized_label(suggestion):
+                    return Route(resolved, miles, "address", suggestion=resolved)
+            except QuoteUnavailable as error:
+                if error.origin:
+                    raise
+                # Keep the separately routed area price if the corrected street cannot be routed.
                 pass
     return replace(route, suggestion=suggestion) if suggestion else route
 

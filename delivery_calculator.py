@@ -166,7 +166,8 @@ with result, st.container(border=True, key="quote_result"):
             if not use_road_miles:
                 st.caption("Try just the town or ZIP for an estimate, or open Quote using road miles.")
         else:
-            if route.suggestion:
+            suggested_match = route.suggestion == route.destination
+            if route.suggestion and not suggested_match:
                 show_suggested_address(route.suggestion)
             label = f"Delivery Price ({route.estimate} estimate)" if route.estimate else "Delivery Price"
             if weight is None:
@@ -177,7 +178,9 @@ with result, st.container(border=True, key="quote_result"):
                 st.caption("Enter shipment weight to select the applicable price.")
             else:
                 st.metric(label, f"${price:,.2f}")
-            if use_road_miles:
+            if suggested_match:
+                show_suggested_address(route.destination)
+            elif use_road_miles:
                 st.caption("Mileage supplied at the counter")
             elif destination.pin:
                 st.caption("Delivery pin (latitude, longitude)")
@@ -187,7 +190,8 @@ with result, st.container(border=True, key="quote_result"):
                 st.caption("Suggested town for estimate")
             else:
                 st.caption("Estimate location" if route.estimate else "Matched address")
-            st.text(route.destination)
+            if not suggested_match:
+                st.text(route.destination)
             if route.estimate in {"place", "city", "ZIP code", "address", "nearby"}:
                 params = {"api": "1", "query": route.destination.split(" · ")[-1]}
                 if route.place_id:

@@ -751,12 +751,14 @@ class AppTests(SearchTests):
     def test_cashier_can_use_a_corrected_address_and_requote(self):
         with patch("delivery.requests.get", side_effect=[
             response({"status": "ZERO_RESULTS"}), response(matrix_response(GILLHAM_TOWN)),
-            response(gillham_geocode()), response(gillham_geocode()),
+            response(gillham_geocode()), response(matrix_response(GILLHAM_ADDRESS, meters=16093)),
+            response(gillham_geocode()),
             response(matrix_response(GILLHAM_ADDRESS, meters=16093)),
         ]) as http:
             self.submit(GILLHAM_ENTRY, 33001.0)
-            self.assertEqual(self.app.metric[0].label, "Delivery Price (city estimate)")
-            self.assertEqual([item.value for item in self.app.text], [GILLHAM_ADDRESS, GILLHAM_TOWN])
+            self.assertEqual(self.app.metric[0].label, "Delivery Price (address estimate)")
+            self.assertEqual(self.app.metric[0].value, "$63.87")
+            self.assertEqual([item.value for item in self.app.text], [GILLHAM_ADDRESS])
             self.button("Use suggested address").click().run()
             self.assertFalse(self.app.exception)
             self.assertEqual(self.app.text_input[0].value, GILLHAM_ADDRESS)
@@ -767,6 +769,16 @@ class AppTests(SearchTests):
             self.assertNotIn("Use suggested address", [item.label for item in self.app.button])
         self.assertIn("1234 s 2nd st, Gillham, AR 71841", http.call_args_list[2].kwargs["params"]["address"])
         self.assertEqual(http.call_args.kwargs["params"]["destinations"], "place_id:test-local-address")
+
+    def test_failed_corrected_street_keeps_the_area_quote(self):
+        with patch("delivery.requests.get", side_effect=[
+            response({"status": "ZERO_RESULTS"}), response(matrix_response(GILLHAM_TOWN)),
+            response(gillham_geocode()), response(matrix_response("", status="NOT_FOUND")),
+        ]):
+            self.submit(GILLHAM_ENTRY, None)
+        self.assertIn("(city)", self.app.metric[0].label)
+        self.assertEqual(self.app.metric[0].value, "$60.11")
+        self.assertEqual([item.value for item in self.app.text], [GILLHAM_ADDRESS, GILLHAM_TOWN])
 
     def test_cashier_gets_city_estimate_when_corrected_street_is_unverified(self):
         with patch("delivery.requests.get", side_effect=[
