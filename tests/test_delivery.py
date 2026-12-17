@@ -112,7 +112,95 @@ def response(body):
     return result
 
 
-class RouteTests(unittest.TestCase):
+class SearchTests(unittest.TestCase):
+    def setUp(self):
+        places = patch("delivery.requests.post", return_value=response({"places": []}))
+        self.places = places.start()
+        self.addCleanup(places.stop)
+
+
+class RouteTests(SearchTests):
+    def test_ranked_search_skips_wrong_town_and_state(self):
+        self.places.return_value = response({"places": [{"id": p} for p in ("wrong", "other", "right")]})
+        label = "1 GP Ln, Gurdon, AR 71743, USA"
+        with patch("delivery.requests.get", side_effect=[
+            response(matrix_response("1 GP Ln, Gurdon, OK 74728, USA")),
+            response(matrix_response("1 GP Ln, Hope, AR 71801, USA")),
+            response(matrix_response(label, meters=135574)),
+        ]) as http:
+            route = get_route(parse_destination("GP PLANT GURDON ARKANSAS"), TEST_KEY, True)
+        self.assertEqual((route.destination, route.estimate, route.place_id), (label, "place", "right"))
+        self.assertEqual(http.call_args.kwargs["params"]["destinations"], "place_id:right")
+        self.assertEqual(self.places.call_args.kwargs["headers"]["X-Goog-FieldMask"], "places.id")
+        self.assertIn("GP PLANT GURDON", self.places.call_args.kwargs["json"]["textQuery"])
+
+    def test_full_state_and_multiword_town_without_places(self):
+        for query, town, state in (("GP PLANT GURDON ARKANSAS", "Gurdon", "AR"),
+                                   ("Supply depot Broken Bow Oklahoma", "Broken Bow", "OK")):
+            label = f"{town}, {state}, USA"
+            self.places.side_effect = requests.Timeout()
+            with self.subTest(query=query), patch("delivery.requests.get", side_effect=[
+                response(matrix_response("", status="NOT_FOUND")), response({"status": "ZERO_RESULTS"}),
+                response(matrix_response(label)),
+            ]):
+                route = get_route(parse_destination(query), TEST_KEY, True)
+                self.assertEqual((route.estimate, route.destination), ("city", label))
+
+    def test_partial_street_search_requires_matching_number_and_zip(self):
+        self.places.return_value = response({"places": [{"id": "wrong"}, {"id": "right"}]})
+        with patch("delivery.requests.get", side_effect=[
+            response({"status": "ZERO_RESULTS"}),
+            response(matrix_response(LOCKESBURG_ADDRESS.replace("1234", "1235"))),
+            response(matrix_response(LOCKESBURG_ADDRESS)),
+        ]):
+            route = get_route(parse_destination(LOCKESBURG_ENTRY), TEST_KEY, True)
+            self.assertEqual((route.place_id, route.suggestion), ("right", LOCKESBURG_ADDRESS))
+
+    def test_place_search_never_overrides_bad_origin(self):
+        self.places.return_value = response({"places": [{"id": "store"}]})
+        with patch("delivery.requests.get", return_value=response(matrix_response(origin="Elsewhere"))) as http:
+            with self.assertRaisesRegex(QuoteUnavailable, "starting address"):
+                get_route(parse_destination("Hardware store, Wickes, Arkansas"), TEST_KEY, True)
+            http.assert_called_once()
+
+    def test_short_search_uses_nearby_driving_match_if_places_and_geocoding_fail(self):
+        self.places.side_effect = requests.HTTPError()
+        with patch("delivery.requests.get", side_effect=[
+            response({"status": "ZERO_RESULTS"}), response(matrix_response(CITY_HALL_MATCH)),
+        ]):
+            route = get_route(parse_destination("Wickes City Hall"), TEST_KEY, True)
+        self.assertEqual((route.estimate, route.destination), ("place", CITY_HALL_MATCH))
+
+    def test_abbreviated_business_can_match_full_name_without_places(self):
+        label = "Example Supply Company, 55 State Rd, Broken Bow, OK 74728, USA"
+        with patch("delivery.requests.get", return_value=response(matrix_response(label))):
+            route = get_route(parse_destination("ES warehouse Broken Bow Oklahoma"), TEST_KEY, True)
+        self.assertEqual((route.estimate, route.destination), ("place", label))
+
+    def test_unqualified_chain_search_skips_distant_branch(self):
+        self.places.return_value = response({"places": [{"id": "far"}, {"id": "near"}]})
+        with patch("delivery.requests.get", side_effect=[
+            response(matrix_response("10 Market St, Denver, CO 80205, USA", meters=1609340)),
+            response(matrix_response(DE_QUEEN_HALL_MATCH)),
+        ]):
+            route = get_route(parse_destination("Example Hardware"), TEST_KEY, True)
+        self.assertEqual((route.destination, route.place_id), (DE_QUEEN_HALL_MATCH, "near"))
+
+    def test_zip_recovery_when_business_is_missing(self):
+        with patch("delivery.requests.get", side_effect=[
+            response(matrix_response("", status="NOT_FOUND")), response({"status": "ZERO_RESULTS"}),
+            response(matrix_response(LOCKESBURG_TOWN)),
+        ]):
+            route = get_route(parse_destination("New building Lockesburg Arkansas 71846"), TEST_KEY, True)
+        self.assertEqual((route.destination, route.estimate), (LOCKESBURG_TOWN, "ZIP code"))
+
+    def test_cashier_query_prices_a_street_response_without_places(self):
+        label = "1 GP Ln, Gurdon, AR 71743, USA"
+        with patch("delivery.requests.get", return_value=response(matrix_response(label))) as http:
+            route = get_route(parse_destination("GP PLANT GURDON ARKANSAS"), TEST_KEY, True)
+        self.assertEqual((route.estimate, route.destination), ("place", label))
+        http.assert_called_once()
+
     def test_plain_language_place_gets_city_estimate_if_google_finds_only_the_entered_town(self):
         for query in ("bogg springs wickes ar", "Bogg Springs, Wickes, AR"):
             replies = [
@@ -195,7 +283,7 @@ class RouteTests(unittest.TestCase):
             route = get_route(parse_destination("Bogg Springs Wickes AR"), TEST_KEY, verify_streets=True)
         self.assertEqual((route.estimate, route.destination), ("city", CITY_MATCH))
 
-    def test_same_name_in_wrong_state_or_multiple_search_matches_are_not_priced(self):
+    def test_wrong_state_or_multiple_matches_require_an_independent_town_route(self):
         wrong_state = general_geocode("point_of_interest", CITY_HALL_MATCH, "Bogg Springs Baptist Camp")
         for part in wrong_state["results"][0]["address_components"]:
             if "administrative_area_level_1" in part["types"]:
@@ -204,11 +292,13 @@ class RouteTests(unittest.TestCase):
         ambiguous["results"].append(ambiguous["results"][0].copy())
         for geocode in (wrong_state, ambiguous):
             with self.subTest(geocode=geocode), patch("delivery.requests.get", side_effect=[
-                response(matrix_response("Wickes, OK, USA")), response(geocode),
+                response(matrix_response("Wickes, OK, USA", meters=200000)), response(geocode),
+                response(matrix_response("Wickes, OK, USA")), response(matrix_response()),
             ]) as http:
-                with self.assertRaisesRegex(QuoteUnavailable, "add the town and state or ZIP"):
-                    get_route(parse_destination("bogg springs wickes ar"), TEST_KEY, verify_streets=True)
-                self.assertEqual(http.call_count, 2)
+                route = get_route(parse_destination("bogg springs wickes ar"), TEST_KEY, verify_streets=True)
+                self.assertEqual(route.destination, CITY_MATCH)
+                self.assertAlmostEqual(route.miles, 19.97, places=2)
+                self.assertEqual(http.call_count, 4)
 
     def test_pin_routes_directly_without_address_lookup(self):
         for entered in (
@@ -508,8 +598,9 @@ class PricingTests(unittest.TestCase):
             calculate_quote(19.97, None)
 
 
-class AppTests(unittest.TestCase):
+class AppTests(SearchTests):
     def setUp(self):
+        super().setUp()
         self.app = AppTest.from_file("../delivery_calculator.py")
         self.app.secrets["GOOGLE_API_KEY"] = TEST_KEY
         self.app.run()
@@ -522,6 +613,18 @@ class AppTests(unittest.TestCase):
 
     def button(self, label):
         return next(item for item in self.app.button if item.label == label)
+
+    def test_location_change_prices_without_button_and_weight_reuses_the_route(self):
+        self.places.return_value = response({"places": [{"id": "test-map-pin"}]})
+        with patch("delivery.requests.get", return_value=response(matrix_response(CITY_HALL_MATCH))) as http:
+            self.app.text_input[0].set_value("City hall Wickes Arkansas").run()
+            self.assertEqual(self.app.metric[0].value, "$60.11")
+            self.assertTrue(any("query_place_id=test-map-pin" in item.value for item in self.app.markdown))
+            self.app.number_input[0].set_value(33001.0).run()
+            self.assertEqual(self.app.metric[0].value, "$90.16")
+            self.app.text_input[0].set_value("").run()
+            self.assertFalse(self.app.metric)
+            http.assert_called_once()
 
     def test_cashier_place_query_shows_a_price_and_estimate_location(self):
         with patch("delivery.requests.get", side_effect=[
@@ -563,9 +666,6 @@ class AppTests(unittest.TestCase):
             self.app.text_input[0].set_value("De Queen, AR").run()
             self.assertFalse(self.app.metric)
             self.assertFalse(self.app.text)
-
-            self.submit("De Queen, AR")
-            self.assertFalse(self.app.metric)
             self.assertIn("could not return a driving route", self.app.info[0].value)
 
             self.submit("De Queen, AR")
@@ -613,7 +713,7 @@ class AppTests(unittest.TestCase):
             self.assertFalse(self.app.warning)
 
             self.app.number_input[0].set_value(33001.0).run()
-            self.assertFalse(self.app.metric)
+            self.assertEqual(self.app.metric[0].value, "$37.50")
             self.submit(DE_QUEEN_HALL, 33001.0)
             self.assertEqual(self.app.metric[0].label, "Delivery Price")
             self.assertEqual(self.app.metric[0].value, "$37.50")

@@ -1,4 +1,6 @@
 from pathlib import Path
+from time import monotonic
+from urllib.parse import urlencode
 
 import streamlit as st
 
@@ -18,6 +20,11 @@ ASSETS = Path(__file__).resolve().parent
 def use_suggested_address(address):
     st.session_state.delivery_location = address
     st.session_state.requote_suggested_address = True
+
+
+def search_changed():
+    st.session_state.pop("last_route", None)
+    st.session_state.search_requested = bool(st.session_state.delivery_location.strip())
 
 
 def show_suggested_address(address):
@@ -95,11 +102,12 @@ with st.container(key="quote_workspace"):
 with inputs:
     raw_destination = st.text_input(
         "Delivery location",
-        placeholder="Address, place name, town, ZIP or pin",
+        placeholder="Business, landmark, address, town, ZIP or pin",
         max_chars=200,
         key="delivery_location",
+        on_change=search_changed,
     )
-    st.caption("Enter an address or town, or paste a map pin.")
+    st.caption("Press Enter to search. Add a town for a closer match.")
     weight = st.number_input(
         "Shipment weight (lbs)", min_value=0.0, value=None, step=100.0, placeholder="Enter weight if known"
     )
@@ -113,15 +121,23 @@ with inputs:
         use_road_miles = st.button("Calculate from road miles")
 
 requote_suggested_address = st.session_state.pop("requote_suggested_address", False)
+search_requested = st.session_state.pop("search_requested", False)
+last_route = st.session_state.get("last_route")
+if last_route and last_route[0] != raw_destination:
+    last_route = None
 with result, st.container(border=True, key="quote_result"):
-    if submitted or requote_suggested_address or use_road_miles:
+    if submitted or requote_suggested_address or use_road_miles or search_requested or last_route:
         try:
             destination = None
             if use_road_miles:
+                st.session_state.pop("last_route", None)
                 if manual_miles is None:
                     raise QuoteUnavailable("Enter the one-way road miles from Bailey.")
                 route = Route(raw_destination.strip() or "Mileage entered at the counter", manual_miles, "manual mileage")
+            elif last_route and not requote_suggested_address and (not submitted or monotonic() - last_route[3] < 5):
+                _, destination, route, _ = last_route
             else:
+                st.session_state.pop("last_route", None)
                 destination = parse_destination(raw_destination)
                 try:
                     api_key = st.secrets["GOOGLE_API_KEY"]
@@ -131,6 +147,7 @@ with result, st.container(border=True, key="quote_result"):
                 if not isinstance(api_key, str) or not api_key.strip():
                     raise QuoteUnavailable("Google routing is unavailable.")
                 route = get_route(destination, api_key, verify_streets)
+                st.session_state.last_route = (raw_destination, destination, route, monotonic())
             pricing_weight = SINGLE_TRIP_MAX_WEIGHT if weight is None else weight
             price, time_block, multiple_trips = calculate_quote(route.miles, pricing_weight)
             if weight is None:
@@ -163,11 +180,19 @@ with result, st.container(border=True, key="quote_result"):
                 st.caption("Mileage supplied at the counter")
             elif destination.pin:
                 st.caption("Delivery pin (latitude, longitude)")
+            elif route.estimate == "place":
+                st.caption("Closest Google Maps match · Confirm the delivery location")
             elif destination.street and route.estimate == "city" and not route.suggestion:
                 st.caption("Suggested town for estimate")
             else:
                 st.caption("Estimate location" if route.estimate else "Matched address")
             st.text(route.destination)
+            if route.estimate in {"place", "city", "ZIP code", "address", "nearby"}:
+                params = {"api": "1", "query": route.destination.split(" · ")[-1]}
+                if route.place_id:
+                    params["query_place_id"] = route.place_id
+                query = urlencode(params)
+                st.markdown(f"[Check location in Google Maps](https://www.google.com/maps/search/?{query})")
             st.markdown(f"**Road miles** · {route.miles:,.2f} mi")
             block_label = "Estimated Paladin time block" if route.estimate else "Paladin time block"
             st.markdown(f"**{block_label}** · {time_block} min")
